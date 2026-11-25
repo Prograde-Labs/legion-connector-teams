@@ -54,7 +54,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   const tools = new Map<number, { name: string; args: string; displayedArgs?: string; activityId?: string }>();
 
   const flushSegment = async (): Promise<void> => {
-    // The no-streamer fallback keeps the full text for the final send.
+    // Without a streamer, keep the full text for the final fallback send.
     if (!deps.stream) return;
     const text = current;
     current = '';
@@ -177,7 +177,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   const finalResponse = typeof data?.response === 'string' ? data.response : undefined;
 
   if (deps.options.maxDetail === 'minimal') {
-    const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1];
+    const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1] ?? current;
     if (hasText(text)) await reply(text);
   } else if (!deps.stream) {
     const text = hasText(current) ? current : finalResponse;

@@ -236,9 +236,9 @@ describe('runCommunicate', () => {
   });
 
   it.each([
-    ['the final response', 'Answer'],
-    ['the last segment', undefined],
-  ] as const)('sends only the final response for minimal detail using %s', async (_label, response) => {
+    ['the final response', 'Final answer', 'Final answer'],
+    ['the last segment', undefined, 'Answer'],
+  ] as const)('sends only the final response for minimal detail using %s', async (_label, response, expected) => {
     const stream = fakeStream();
     const send = vi.fn(async () => undefined);
     await runCommunicate({
@@ -254,9 +254,23 @@ describe('runCommunicate', () => {
       options: options({ maxDetail: 'minimal' }), stream, send,
     });
     expect(send).toHaveBeenCalledOnce();
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: expected, ...aiLabel }));
     expect(stream.messages).toEqual([]);
     expect(stream.updates).toEqual([]);
+  });
+
+  it('sends buffered text for minimal detail without a streamer', async () => {
+    const send = vi.fn(async () => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'stream:done', result: { status: 'success', data: {} } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options({ maxDetail: 'minimal' }), send,
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
   });
 
   it('renders approval cards for pending_approval', async () => {
