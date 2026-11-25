@@ -17,15 +17,41 @@ function fakeCtx(chunks: StreamChunk[]) {
   } as unknown as ConnectorContext;
 }
 
-function fakeStream(): TeamsStreamer & { emitted: string[]; updates: string[]; closed: number } {
-  return {
-    emitted: [],
-    updates: [],
-    closed: 0,
-    emit(activity) { this.emitted.push(String(activity)); },
-    update(text) { this.updates.push(text); },
-    async close() { this.closed++; return { id: 'm1' }; },
+function fakeStream() {
+  const stream = {
+    emitted: [] as string[],
+    messages: [] as string[],
+    updates: [] as string[],
+    open: '',
+    closes: 0,
+    clears: 0,
+    failCloseOnce: false,
+    emit(activity: MessageActivityInput | string) {
+      const text = String(activity);
+      stream.emitted.push(text);
+      stream.open += text;
+    },
+    update(text: string) {
+      stream.updates.push(text);
+    },
+    clearText() {
+      stream.clears++;
+      stream.open = '';
+      stream.emitted.length = 0;
+    },
+    async close() {
+      stream.closes++;
+      const text = stream.open;
+      stream.open = '';
+      if (stream.failCloseOnce) {
+        stream.failCloseOnce = false;
+        throw new Error('Bearer secret-token');
+      }
+      if (text) stream.messages.push(text);
+      return { id: `m${stream.closes}` };
+    },
   };
+  return stream;
 }
 
 const options = (overrides = {}) => resolveOptions({ stateDir: '/tmp/x', ...overrides });
@@ -33,17 +59,19 @@ const aiLabel = { entities: [expect.objectContaining({ additionalType: ['AIGener
 
 describe('runCommunicate', () => {
   it('replaces native stream text on a snapshot', async () => {
-    const stream = { ...fakeStream(), clearText() { this.emitted.length = 0; } };
+    const stream = fakeStream();
     await runCommunicate({
       ctx: fakeCtx([
         { type: 'text_delta', delta: 'draft' },
         { type: 'message_snapshot', content: 'final' },
         { type: 'text_delta', delta: '!' },
+        { type: 'stream:done', result: { status: 'success' } },
       ]),
       userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream,
       send: async () => undefined,
     });
     expect(stream.emitted).toEqual(['final', '!']);
+    expect(stream.messages).toEqual(['final!']);
   });
 
   it('stops typing before the final streamed message', async () => {
@@ -54,7 +82,10 @@ describe('runCommunicate', () => {
       async close() { order.push('close'); return { id: 'm1' }; },
     };
     await runCommunicate({
-      ctx: fakeCtx([{ type: 'stream:done', result: { status: 'success' } }]),
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
       userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream,
       send: async () => undefined,
       stopTyping: () => order.push('stopTyping'),
@@ -110,13 +141,14 @@ describe('runCommunicate', () => {
     try {
       const { conversationId } = await runCommunicate({
         ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Checking.' },
           { type: 'tool_call_start', index: 0, id: 't1', name: 'search' },
           { type: 'tool_call_args_delta', index: 0, delta: 'query' },
           { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } },
         ]),
         userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options({ toolDisplay: 'cards' }), stream, send,
       });
-      expect(stream.closed).toBe(1);
+      expect(stream.closes).toBe(1);
       expect(conversationId).toBe('thread-1');
       expect(log).toHaveBeenCalled();
       expect(JSON.stringify(log.mock.calls)).not.toContain('secret-token');
@@ -183,7 +215,7 @@ describe('runCommunicate', () => {
     expect(result.conversationId).toBe('thread-1');
     expect(stream.emitted).toEqual(['Hello ', 'world']);
     expect(stream.updates).toContain('Thinking…');
-    expect(stream.closed).toBe(1);
+    expect(stream.closes).toBe(1);
   });
 
   it('buffers and sends once for minimal detail', async () => {
@@ -308,22 +340,200 @@ describe('runCommunicate', () => {
     vi.mocked(ctx.streamTool).mockResolvedValue({
       conversationId: 'conv-1',
       gen: (async function* (): AsyncGenerator<StreamChunk> {
+        yield { type: 'text_delta', delta: 'Answer' };
         yield { type: 'stream:done', result: { status: 'success' } };
-        expect(stream.closed).toBe(1);
+        expect(stream.closes).toBe(1);
       })(),
     });
     await runCommunicate({
       ctx, userId: 'alice', botOwnerId: 'assistant', text: 'hi',
       options: options(), stream, send: async () => undefined,
     });
-    expect(stream.closed).toBe(1);
+    expect(stream.closes).toBe(1);
+  });
+
+  it('starts a new message for each iteration', async () => {
+    const stream = fakeStream();
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'text_delta', delta: 'First' },
+        { type: 'iteration_start', iteration: 2 },
+        { type: 'text_delta', delta: 'Second' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream,
+      send: async () => undefined,
+    });
+    expect(stream.messages).toEqual(['First', 'Second']);
+    expect(stream.closes).toBe(2);
+  });
+
+  it('closes the narration before sending a tool card', async () => {
+    const order: string[] = [];
+    const stream = fakeStream();
+    const close = stream.close.bind(stream);
+    stream.close = async () => {
+      order.push('close');
+      return close();
+    };
+    const send = vi.fn(async () => {
+      order.push('send');
+      return { id: 'card-1' };
+    });
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Checking.' },
+        { type: 'tool_call_start', index: 0, id: 't1', name: 'search' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options({ toolDisplay: 'cards' }), stream, send,
+    });
+    expect(stream.messages).toEqual(['Checking.']);
+    expect(order[0]).toBe('close');
+    expect(order[1]).toBe('send');
+  });
+
+  it('does not close or send for an empty iteration', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async () => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'iteration_start', iteration: 2 },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream, send,
+    });
+    expect(stream.messages).toEqual([]);
+    expect(stream.closes).toBe(0);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('clears a whitespace-only segment instead of sending it', async () => {
+    const stream = fakeStream();
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'text_delta', delta: '   ' },
+        { type: 'iteration_start', iteration: 2 },
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream,
+      send: async () => undefined,
+    });
+    expect(stream.clears).toBe(1);
+    expect(stream.messages).toEqual(['Answer']);
+  });
+
+  it('closes text before showing the next tool status', async () => {
+    const order: string[] = [];
+    const stream = fakeStream();
+    const close = stream.close.bind(stream);
+    stream.close = async () => {
+      order.push('close');
+      return close();
+    };
+    const update = stream.update.bind(stream);
+    stream.update = (text) => {
+      if (text.startsWith('Calling')) order.push('calling');
+      update(text);
+    };
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Checking.' },
+        { type: 'tool_call_start', index: 0, id: 't1', name: 'search' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options({ toolDisplay: 'status' }), stream, send: async () => undefined,
+    });
+    expect(stream.messages).toEqual(['Checking.']);
+    expect(order).toEqual(['close', 'calling']);
+  });
+
+  it('finalizes text before awaiting approval and sending approval cards', async () => {
+    const order: string[] = [];
+    const stream = fakeStream();
+    const close = stream.close.bind(stream);
+    stream.close = async () => {
+      order.push('close');
+      return close();
+    };
+    const update = stream.update.bind(stream);
+    stream.update = (text) => {
+      order.push(`update:${text}`);
+      update(text);
+    };
+    const send = vi.fn(async () => {
+      order.push('send');
+      return undefined;
+    });
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Working' },
+        {
+          type: 'stream:done',
+          result: {
+            status: 'pending_approval',
+            data: {
+              approvalRequests: [
+                { approvalId: 'ap-1', requesterId: 'assistant', tool: 'communicate', args: {} },
+              ],
+            },
+          },
+        },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream, send,
+    });
+    expect(stream.messages).toEqual(['Working']);
+    expect(order).toEqual(['close', 'update:Awaiting approval…', 'send']);
+  });
+
+  it('closes streamed text before a timeout notice', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async () => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Partial' },
+        { type: 'call_timeout', timeoutMs: 500 },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream, send,
+    });
+    expect(stream.messages).toEqual(['Partial']);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'Timed out after 500 ms.', ...aiLabel,
+    }));
+  });
+
+  it('closes streamed text before reporting a stream error', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async () => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Partial' },
+        { type: 'stream:error', error: 'failed' },
+        { type: 'stream:done', result: { status: 'error', error: 'failed' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream, send,
+    });
+    expect(stream.messages).toEqual(['Partial']);
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Error: failed', ...aiLabel }));
   });
 });
 
 describe('runCommunicate activity ids', () => {
-  it('returns the stored Legion message id and the streamed activity id', async () => {
+  it('returns the stored Legion message id and the last streamed activity id', async () => {
     const stream = fakeStream();
     const ctx = fakeCtx([
+      { type: 'iteration_start', iteration: 1 },
+      { type: 'text_delta', delta: 'First' },
+      { type: 'iteration_start', iteration: 2 },
+      { type: 'text_delta', delta: 'Second' },
       {
         type: 'stream:done',
         result: {
@@ -342,6 +552,6 @@ describe('runCommunicate activity ids', () => {
       send: async () => undefined,
     });
     expect(result.storedMessageId).toBe('msg-1');
-    expect(result.outboundActivityId).toBe('m1');
+    expect(result.outboundActivityId).toBe('m2');
   });
 });
