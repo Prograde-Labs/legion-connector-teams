@@ -72,6 +72,9 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     } catch {
       // SDK errors may include credentials or the stream payload. Do not log them.
       console.error('Teams stream close failed');
+      // The SDK keeps the failed cycle's text; discard it so the next segment
+      // does not re-emit this segment's text.
+      deps.stream.clearText?.();
       await reply(text);
     }
   };
@@ -127,7 +130,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
           const sent = await sendCard(
             new MessageActivityInput().addCard('adaptive', toolCard(chunk.name, '(args pending)')),
           );
-          tools.set(chunk.index, { name: chunk.name, args: '', activityId: sent?.id });
+          tools.set(chunk.index, { name: chunk.name, args: '', displayedArgs: '', activityId: sent?.id });
         }
         break;
       case 'tool_call_args_delta': {

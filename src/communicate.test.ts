@@ -41,12 +41,12 @@ function fakeStream() {
     },
     async close() {
       stream.closes++;
-      const text = stream.open;
-      stream.open = '';
       if (stream.failCloseOnce) {
         stream.failCloseOnce = false;
         throw new Error('Bearer secret-token');
       }
+      const text = stream.open;
+      stream.open = '';
       if (text) stream.messages.push(text);
       return { id: `m${stream.closes}` };
     },
@@ -129,6 +129,20 @@ describe('runCommunicate', () => {
     expect(send).toHaveBeenCalledOnce();
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
     expect(conversationId).toBe('conv-1');
+  });
+
+  it('does not send an extra message when the final response matches the streamed answer', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async () => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'stream:done', result: { status: 'success', data: { response: 'Answer' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream, send,
+    });
+    expect(stream.messages).toEqual(['Answer']);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it.each(['initial send', 'edit'])('closes the stream and returns the thread after a tool card %s fails', async (stage) => {
@@ -423,11 +437,42 @@ describe('runCommunicate', () => {
         userId: 'alice', botOwnerId: 'assistant', text: 'hi',
         options: options({ toolDisplay: 'off' }), stream, send,
       });
+      expect(send).toHaveBeenCalledTimes(1);
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'First', ...aiLabel }));
       expect(stream.messages).toEqual(['Second']);
       expect(outboundActivityId).toBe('m2');
       expect(log).toHaveBeenCalledWith('Teams stream close failed');
       expect(JSON.stringify(log.mock.calls)).not.toContain('secret-token');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('keeps the last successful activity id when a later segment fails to close', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async () => undefined);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const ctx = fakeCtx([]);
+    vi.mocked(ctx.streamTool).mockResolvedValue({
+      conversationId: 'conv-1',
+      gen: (async function* (): AsyncGenerator<StreamChunk> {
+        yield { type: 'text_delta', delta: 'First' };
+        yield { type: 'iteration_start', iteration: 2 };
+        stream.failCloseOnce = true;
+        yield { type: 'text_delta', delta: 'Second' };
+        yield { type: 'iteration_start', iteration: 3 };
+        yield { type: 'stream:done', result: { status: 'success' } };
+      })(),
+    });
+    try {
+      const { outboundActivityId } = await runCommunicate({
+        ctx, userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        options: options(), stream, send,
+      });
+      expect(stream.messages).toEqual(['First']);
+      expect(send).toHaveBeenCalledOnce();
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Second', ...aiLabel }));
+      expect(outboundActivityId).toBe('m1');
     } finally {
       log.mockRestore();
     }
@@ -449,14 +494,15 @@ describe('runCommunicate', () => {
       ctx: fakeCtx([
         { type: 'text_delta', delta: 'Checking.' },
         { type: 'tool_call_start', index: 0, id: 't1', name: 'search' },
+        { type: 'iteration_start', iteration: 2 },
+        { type: 'text_delta', delta: 'Answer' },
         { type: 'stream:done', result: { status: 'success' } },
       ]),
       userId: 'alice', botOwnerId: 'assistant', text: 'hi',
       options: options({ toolDisplay: 'cards' }), stream, send,
     });
-    expect(stream.messages).toEqual(['Checking.']);
-    expect(order[0]).toBe('close');
-    expect(order[1]).toBe('send');
+    expect(stream.messages).toEqual(['Checking.', 'Answer']);
+    expect(order).toEqual(['close', 'send', 'close']);
   });
 
   it('does not close or send for an empty iteration', async () => {
