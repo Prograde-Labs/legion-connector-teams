@@ -54,8 +54,8 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   const tools = new Map<number, { name: string; args: string; displayedArgs?: string; activityId?: string }>();
 
   const flushSegment = async (): Promise<void> => {
-    // Minimal detail and the no-streamer fallback keep the full text for the final send.
-    if (!deps.stream || deps.options.maxDetail === 'minimal') return;
+    // The no-streamer fallback keeps the full text for the final send.
+    if (!deps.stream) return;
     const text = current;
     current = '';
     if (!hasText(text)) {
@@ -63,6 +63,9 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       return;
     }
     segments.push(text);
+    // Minimal detail still segments so the final response can be selected,
+    // but it never streams or closes a message.
+    if (deps.options.maxDetail === 'minimal') return;
     const sent = await deps.stream.close();
     outboundActivityId = sent?.id ?? outboundActivityId;
   };
@@ -173,7 +176,10 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     typeof data?.storedMessageId === 'string' ? data.storedMessageId : undefined;
   const finalResponse = typeof data?.response === 'string' ? data.response : undefined;
 
-  if (deps.options.maxDetail === 'minimal' || !deps.stream) {
+  if (deps.options.maxDetail === 'minimal') {
+    const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1];
+    if (hasText(text)) await reply(text);
+  } else if (!deps.stream) {
     const text = hasText(current) ? current : finalResponse;
     if (hasText(text)) await reply(text);
   } else if (hasText(finalResponse) && finalResponse !== segments[segments.length - 1]) {

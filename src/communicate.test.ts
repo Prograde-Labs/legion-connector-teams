@@ -235,6 +235,30 @@ describe('runCommunicate', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Hello world', ...aiLabel }));
   });
 
+  it.each([
+    ['the final response', 'Answer'],
+    ['the last segment', undefined],
+  ] as const)('sends only the final response for minimal detail using %s', async (_label, response) => {
+    const stream = fakeStream();
+    const send = vi.fn(async () => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'text_delta', delta: 'Let me check.' },
+        { type: 'tool_call_start', index: 0, id: 't1', name: 'search' },
+        { type: 'iteration_start', iteration: 2 },
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'stream:done', result: { status: 'success', data: response ? { response } : {} } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options({ maxDetail: 'minimal' }), stream, send,
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
+    expect(stream.messages).toEqual([]);
+    expect(stream.updates).toEqual([]);
+  });
+
   it('renders approval cards for pending_approval', async () => {
     const send = vi.fn(async () => undefined);
     const stream = fakeStream();
