@@ -407,6 +407,32 @@ describe('runCommunicate', () => {
     expect(stream.closes).toBe(2);
   });
 
+  it('falls back to labeled text when closing a segment fails', async () => {
+    const stream = fakeStream();
+    stream.failCloseOnce = true;
+    const send = vi.fn(async () => undefined);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { outboundActivityId } = await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'First' },
+          { type: 'tool_call_start', index: 0, id: 't1', name: 'search' },
+          { type: 'text_delta', delta: 'Second' },
+          { type: 'stream:done', result: { status: 'success' } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        options: options({ toolDisplay: 'off' }), stream, send,
+      });
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'First', ...aiLabel }));
+      expect(stream.messages).toEqual(['Second']);
+      expect(outboundActivityId).toBe('m2');
+      expect(log).toHaveBeenCalledWith('Teams stream close failed');
+      expect(JSON.stringify(log.mock.calls)).not.toContain('secret-token');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('closes the narration before sending a tool card', async () => {
     const order: string[] = [];
     const stream = fakeStream();

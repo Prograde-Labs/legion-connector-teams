@@ -66,8 +66,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     // Minimal detail still segments so the final response can be selected,
     // but it never streams or closes a message.
     if (deps.options.maxDetail === 'minimal') return;
-    const sent = await deps.stream.close();
-    outboundActivityId = sent?.id ?? outboundActivityId;
+    try {
+      const sent = await deps.stream.close();
+      outboundActivityId = sent?.id ?? outboundActivityId;
+    } catch {
+      // SDK errors may include credentials or the stream payload. Do not log them.
+      console.error('Teams stream close failed');
+      await reply(text);
+    }
   };
 
   async function sendCard(card: MessageActivityInput): Promise<{ id?: string } | undefined> {
