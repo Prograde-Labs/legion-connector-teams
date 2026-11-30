@@ -618,6 +618,7 @@ describe('handleInbound message records', () => {
     s.streamTool = vi.fn(async () => ({
       conversationId: 'conv-1',
       gen: (async function* (): AsyncGenerator<StreamChunk> {
+        yield { type: 'text_delta', delta: 'Answer' };
         yield {
           type: 'stream:done',
           result: {

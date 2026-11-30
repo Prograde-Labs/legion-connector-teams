@@ -72,7 +72,7 @@ Options and defaults:
 | `maxCardBytes` | `28000` | Maximum serialized Adaptive Card size accepted by `teams__send_card`. |
 | `compaction` | unset | `{ agentId, instruction? }` for `/compact`; `agentId` is the summarizer agent and `instruction` overrides the default summarization instruction. |
 
-HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 and group chats; team channels are not supported. Teams allows one open stream per chat, so inbound turns are serialized per conversation.
+HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 and group chats; team channels are not supported. Teams allows one open stream per chat, so inbound turns are serialized per conversation. Each agent text block streams as its own message: narration before a tool call is committed before the tool card or status, and the final answer is a separate message. All segments reply to the original inbound activity. With `maxDetail: "minimal"`, only the final response is sent.
 
 ## Identity and credentials
 
@@ -202,7 +202,7 @@ approval flow for button tools is a follow-up.
 
 - `teams__send_card` takes either a `participantId` (a user or group participant, resolved the same way as outbound `communicate`) or a raw `conversationId` that belongs to the caller's bot.
 - `teams__post_reaction` accepts a Legion message ID or a Teams activity ID as `messageId`. A raw activity ID that the connector has not recorded also needs `conversationId`.
-- Reactions by Legion message ID only work on messages the connector recorded: streamed replies and `deliverMessage` sends. Approval cards and `reply()` fallbacks are not recorded.
+- Reactions by Legion message ID only work on messages the connector recorded: the last streamed text segment of a turn and `deliverMessage` sends. Earlier narration segments, approval cards, and `reply()` fallbacks are not recorded.
 
 **State migration.** The state schema is now v3, which adds message records. State migrates forward automatically on load (v1/v2 to v3). An older connector binary that reads v3 state backs it up and starts empty, so a downgrade resets state.
 

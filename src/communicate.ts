@@ -26,6 +26,9 @@ export interface CommunicateDeps {
   stopTyping?: () => void;
 }
 
+const hasText = (text: string | undefined): text is string =>
+  typeof text === 'string' && text.trim().length > 0;
+
 export async function runCommunicate(deps: CommunicateDeps): Promise<{
   result: ToolResult;
   conversationId: string | undefined;
@@ -33,11 +36,8 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   outboundActivityId?: string;
 }> {
   let outboundActivityId: string | undefined;
-  const closeStream = async (): Promise<void> => {
-    if (!deps.stream) return;
-    const sent = await deps.stream.close();
-    outboundActivityId = sent?.id ?? outboundActivityId;
-  };
+  let current = '';
+  const segments: string[] = [];
 
   const { gen, conversationId } = await deps.ctx.streamTool(deps.userId, 'communicate', {
     to: deps.botOwnerId,
@@ -46,14 +46,38 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     conversationId: deps.conversationId,
   });
 
-  let buffer = '';
   let final: ToolResult | undefined;
   let sawError = false;
   let errorText = '';
   let errorSent = false;
-  let closed = false;
   const reply = (text: string) => sendText(deps.send, deps.options.aiLabel, text);
   const tools = new Map<number, { name: string; args: string; displayedArgs?: string; activityId?: string }>();
+
+  const flushSegment = async (): Promise<void> => {
+    // Without a streamer, keep the full text for the final fallback send.
+    if (!deps.stream) return;
+    const text = current;
+    current = '';
+    if (!hasText(text)) {
+      if (text) deps.stream.clearText?.();
+      return;
+    }
+    segments.push(text);
+    // Minimal detail still segments so the final response can be selected,
+    // but it never streams or closes a message.
+    if (deps.options.maxDetail === 'minimal') return;
+    try {
+      const sent = await deps.stream.close();
+      outboundActivityId = sent?.id ?? outboundActivityId;
+    } catch {
+      // SDK errors may include credentials or the stream payload. Do not log them.
+      console.error('Teams stream close failed');
+      // The SDK keeps the failed cycle's text; discard it so the next segment
+      // does not re-emit this segment's text.
+      deps.stream.clearText?.();
+      await reply(text);
+    }
+  };
 
   async function sendCard(card: MessageActivityInput): Promise<{ id?: string } | undefined> {
     try {
@@ -80,22 +104,24 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   for await (const chunk of gen as AsyncGenerator<StreamChunk>) {
     switch (chunk.type) {
       case 'iteration_start':
+        await flushSegment();
         await refreshToolCards();
         tools.clear();
         if (deps.options.maxDetail !== 'minimal') deps.stream?.update('Thinking…');
         break;
       case 'text_delta':
-        buffer += chunk.delta;
+        current += chunk.delta;
         if (deps.options.maxDetail !== 'minimal') deps.stream?.emit(chunk.delta);
         break;
       case 'message_snapshot':
-        buffer = chunk.content;
+        current = chunk.content;
         if (deps.options.maxDetail !== 'minimal' && deps.stream) {
           deps.stream.clearText?.();
-          deps.stream.emit(buffer);
+          if (current) deps.stream.emit(current);
         }
         break;
       case 'tool_call_start':
+        await flushSegment();
         if (deps.options.maxDetail === 'minimal') break;
         if (deps.options.toolDisplay === 'status') {
           deps.stream?.update(`Calling ${chunk.name}…`);
@@ -104,7 +130,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
           const sent = await sendCard(
             new MessageActivityInput().addCard('adaptive', toolCard(chunk.name, '(args pending)')),
           );
-          tools.set(chunk.index, { name: chunk.name, args: '', activityId: sent?.id });
+          tools.set(chunk.index, { name: chunk.name, args: '', displayedArgs: '', activityId: sent?.id });
         }
         break;
       case 'tool_call_args_delta': {
@@ -114,20 +140,16 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       }
       case 'call_timeout':
         deps.stopTyping?.();
+        await flushSegment();
         await reply(`Timed out after ${chunk.timeoutMs} ms.`);
         break;
       case 'stream:done':
         final = chunk.result;
-        await refreshToolCards();
-        // The turn is over; stop the periodic typing tick before the final
-        // message so no typing activity lands after the reply.
         deps.stopTyping?.();
-        if (deps.options.maxDetail !== 'minimal' && !closed && deps.stream) {
-          // Replace a stale "Calling <tool>…" status when the turn paused for
-          // approval; the resumed reply arrives as a separate message.
-          if (final.status === 'pending_approval') deps.stream.update('Awaiting approval…');
-          closed = true;
-          await closeStream();
+        await flushSegment();
+        await refreshToolCards();
+        if (deps.options.maxDetail !== 'minimal' && final.status === 'pending_approval') {
+          deps.stream?.update('Awaiting approval…');
         }
         break;
       case 'stream:error':
@@ -136,6 +158,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         if (!errorSent) {
           errorSent = true;
           deps.stopTyping?.();
+          await flushSegment();
           await reply(`Error: ${errorText}`);
         }
         break;
@@ -149,15 +172,8 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     final ??= { status: 'error', error: errorText };
   }
 
-  // Any remaining delivery path also ends the turn.
   deps.stopTyping?.();
-
-  if (deps.options.maxDetail === 'minimal' || !deps.stream) {
-    if (buffer) await reply(buffer);
-  } else if (!closed) {
-    closed = true;
-    await closeStream();
-  }
+  await flushSegment();
 
   const data = final?.data as {
     conversationId?: unknown;
@@ -167,8 +183,16 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   } | undefined;
   const storedMessageId =
     typeof data?.storedMessageId === 'string' ? data.storedMessageId : undefined;
-  if (!buffer && typeof data?.response === 'string') {
-    await reply(data.response);
+  const finalResponse = typeof data?.response === 'string' ? data.response : undefined;
+
+  if (deps.options.maxDetail === 'minimal') {
+    const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1] ?? current;
+    if (hasText(text)) await reply(text);
+  } else if (!deps.stream) {
+    const text = hasText(current) ? current : finalResponse;
+    if (hasText(text)) await reply(text);
+  } else if (hasText(finalResponse) && finalResponse !== segments[segments.length - 1]) {
+    await reply(finalResponse);
   }
 
   if (final?.status === 'pending_approval') {
