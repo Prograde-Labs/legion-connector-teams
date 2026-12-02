@@ -61,6 +61,25 @@ const groupActivity = (text: string, overrides: Record<string, unknown> = {}) =>
   ...overrides,
 });
 
+const channelActivity = (text: string, overrides: Record<string, unknown> = {}) => ({
+  id: 'msg-root',
+  from: { id: '29:1', name: 'Alice', aadObjectId: 'aad-1' },
+  recipient: { id: 'bot-1' },
+  conversation: { id: '19:channel@thread.tacv2', conversationType: 'channel', name: 'General' },
+  channelData: {
+    tenant: { id: 't' },
+    channel: { id: '19:channel@thread.tacv2', name: 'General', type: 'standard' },
+    team: { id: 'team-1', name: 'Engineering' },
+    replyChain: { id: 'msg-root' },
+  },
+  serviceUrl: 'https://smba.trafficmanager.net/teams/',
+  entities: [
+    { type: 'mention', text: '<at>Assistant</at>', mentioned: { id: 'bot-1', name: 'Assistant' } },
+  ],
+  text,
+  ...overrides,
+});
+
 const captureReply = () => vi.fn(async (_value: unknown) => undefined);
 const label = { entities: [expect.objectContaining({ additionalType: ['AIGeneratedContent'] })] };
 const alice = { id: 'alice', identities: [{ connector: 'teams', externalId: 'aad-1' }] };
@@ -72,8 +91,8 @@ function inboundDeps(s: ReturnType<typeof setup>, options = {}) {
 
 describe('handleInbound', () => {
   it.each([
-    [{ conversation: { conversationType: 'channel', id: 'channel-1' } }, 'Only personal chats and group chats are supported.'],
-    [{ conversation: { id: 'conv-1' } }, 'Only personal chats and group chats are supported.'],
+    [{ conversation: { conversationType: 'meeting', id: 'meeting-1' } }, 'Only personal chats, group chats, and channels are supported.'],
+    [{ conversation: { id: 'conv-1' } }, 'Only personal chats, group chats, and channels are supported.'],
     [{ channelData: { tenant: { id: 'other' } } }, 'This bot is not available in your tenant.'],
     [{ channelData: undefined }, 'This bot is not available in your tenant.'],
   ] as const)('rejects unsupported chat or tenant data before resolving identity', async (override, text) => {
@@ -93,7 +112,7 @@ describe('handleInbound', () => {
       inboundDeps(s, { groupChats: false }),
       { activity: groupActivity('hello'), send },
     );
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Only personal chats are supported.' }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Only personal chats and channels are supported.' }));
     expect(s.collective.findByIdentity).not.toHaveBeenCalled();
   });
 
@@ -652,5 +671,290 @@ describe('handleInbound message records', () => {
       conversationId: 'conv-1',
     });
     expect(s.save).toHaveBeenCalled();
+  });
+});
+
+describe('handleInbound channels', () => {
+  const channelId = '19:channel@thread.tacv2';
+  const channel = {
+    id: 'team-general', name: 'General', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams-channel', externalId: channelId }],
+  };
+
+  it('communicates as the channel participant with attribution and a reply hint', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), { activity: channelActivity('hello'), send });
+    const key = `app:team-general:${channelId};messageid=msg-root`;
+    expect(s.streamTool).toHaveBeenCalledWith('team-general', 'communicate', expect.objectContaining({
+      to: 'assistant',
+      message: '[Alice]: hello',
+      conversationId: undefined,
+    }));
+    expect(s.state.conversations[key]).toMatchObject({
+      conversationId: `${channelId};messageid=msg-root`,
+      conversationType: 'channel',
+      externalId: channelId,
+      channelId,
+      channelName: 'General',
+      channelType: 'standard',
+      teamId: 'team-1',
+      teamName: 'Engineering',
+      rootMessageId: 'msg-root',
+    });
+    expect(s.state.legionConversations[key]).toBe('thread-1');
+    expect(s.state.legionConversationTargets['thread-1']).toBe(key);
+    expect(s.ctx.registry.setActive).toHaveBeenCalledWith('team-general', 'teams');
+  });
+
+  it('uses the same thread key for a top-level post and a thread reply', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    const threadId = `${channelId};messageid=msg-root`;
+    await handleInbound(inboundDeps(s), { activity: channelActivity('hello'), send });
+    await handleInbound(inboundDeps(s), {
+      activity: channelActivity('follow-up', {
+        id: 'msg-reply',
+        conversation: { id: threadId, conversationType: 'channel' },
+        channelData: {
+          tenant: { id: 't' },
+          channel: { id: channelId, name: 'General', type: 'standard' },
+          team: { id: 'team-1', name: 'Engineering' },
+          replyChain: { id: 'msg-root' },
+        },
+      }),
+      send,
+    });
+    const key = `app:team-general:${threadId}`;
+    expect(s.state.conversations[key]).toMatchObject({ conversationId: threadId });
+    expect(s.streamTool).toHaveBeenNthCalledWith(2, 'team-general', 'communicate', expect.objectContaining({
+      conversationId: 'thread-1',
+    }));
+  });
+
+  it('ignores a channel message that does not mention the bot', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), {
+      activity: channelActivity('hello', {
+        entities: [
+          { type: 'mention', text: '<at>Bob</at>', mentioned: { id: 'human-2', name: 'Bob' } },
+        ],
+      }),
+      send,
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(s.streamTool).not.toHaveBeenCalled();
+    expect(s.save).not.toHaveBeenCalled();
+  });
+
+  it('rejects private and shared channels', async () => {
+    const s = setup([alice, channel]);
+    for (const type of ['private', 'shared']) {
+      const send = captureReply();
+      await handleInbound(inboundDeps(s), {
+        activity: channelActivity('hello', {
+          channelData: {
+            tenant: { id: 't' },
+            channel: { id: channelId, name: 'General', type },
+            team: { id: 'team-1', name: 'Engineering' },
+            replyChain: { id: 'msg-root' },
+          },
+        }),
+        send,
+      });
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        text: 'Only standard channels are supported.',
+      }));
+    }
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
+  it('rejects a channel activity without a channel or thread id', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), {
+      activity: channelActivity('hello', {
+        channelData: { tenant: { id: 't' }, team: { id: 'team-1' } },
+      }),
+      send,
+    });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'Unable to read the channel conversation.',
+    }));
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
+  it('rejects channels when channels is disabled', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    await handleInbound(
+      inboundDeps(s, { channels: false }),
+      { activity: channelActivity('hello'), send },
+    );
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'Only personal chats and group chats are supported.',
+    }));
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
+  it('issues a pairing code for an unknown channel', async () => {
+    const s = setup([alice]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), { activity: channelActivity('hello'), send });
+    const [code, pending] = Object.entries(s.state.pendingPairs)[0];
+    expect(pending).toMatchObject({
+      appId: 'app', connector: 'teams-channel', externalId: channelId,
+    });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringMatching(/isn't registered.*Channel ID: 19:channel@thread\.tacv2/),
+    }));
+    expect(s.streamTool).not.toHaveBeenCalled();
+    expect(code).toMatch(/^[2-9A-HJ-NP-Z]{6}$/);
+  });
+
+  it('tells a rejected channel how to register', async () => {
+    const s = setup([alice]);
+    const send = captureReply();
+    await handleInbound(
+      inboundDeps(s, { unknownUserPolicy: 'reject' }),
+      { activity: channelActivity('hello'), send },
+    );
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringMatching(/19:channel@thread\.tacv2.*administrator/i),
+    }));
+  });
+
+  it('auto-provisions and pairs an unknown channel', async () => {
+    const s = setup([alice]);
+    const send = captureReply();
+    await handleInbound(
+      inboundDeps(s, { unknownUserPolicy: 'auto-provision' }),
+      { activity: channelActivity('hello'), send },
+    );
+    expect(s.callTool).toHaveBeenCalledWith('operator', 'create_user', expect.objectContaining({
+      id: 'teams-channel-general-crajtp',
+      name: '#General (Engineering)',
+      tools: {
+        communicate: 'auto',
+        approval_response: 'auto',
+        list_conversations: 'auto',
+        get_conversation: 'auto',
+        query_usage: 'auto',
+        compact_conversation: 'auto',
+      },
+    }));
+    expect(s.callTool).toHaveBeenCalledWith('operator', 'pair', {
+      participantId: 'teams-channel-general-crajtp',
+      connector: 'teams-channel',
+      externalId: channelId,
+    });
+    expect(send.mock.calls[0][0]).toHaveProperty('text', expect.stringMatching(/Welcome/));
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
+  it('isolates fallback channel conversations by thread', async () => {
+    const s = setup([alice, { id: 'operator', name: 'Operator', type: 'user', tools: {}, status: 'active' }]);
+    const deps = inboundDeps(s, { unknownUserPolicy: 'fallback', fallbackUserId: 'operator' });
+    const send = captureReply();
+    s.streamTool
+      .mockResolvedValueOnce({
+        conversationId: 'conv-1',
+        gen: (async function* (): AsyncGenerator<StreamChunk> {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-c1' } } };
+        })(),
+      })
+      .mockResolvedValueOnce({
+        conversationId: 'conv-1',
+        gen: (async function* (): AsyncGenerator<StreamChunk> {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-c2' } } };
+        })(),
+      });
+    for (const root of ['root-1', 'root-2']) {
+      await handleInbound(deps, {
+        activity: channelActivity('hello', {
+          id: root,
+          channelData: {
+            tenant: { id: 't' },
+            channel: { id: channelId, name: 'General', type: 'standard' },
+            team: { id: 'team-1', name: 'Engineering' },
+            replyChain: { id: root },
+          },
+        }),
+        send,
+      });
+    }
+    expect(s.streamTool).toHaveBeenNthCalledWith(1, 'operator', 'communicate', expect.objectContaining({
+      message: '[Alice]: hello',
+    }));
+    expect(s.state.conversations).toMatchObject({
+      [`app:operator:${channelId};messageid=root-1`]: { conversationId: `${channelId};messageid=root-1` },
+      [`app:operator:${channelId};messageid=root-2`]: { conversationId: `${channelId};messageid=root-2` },
+    });
+    expect(s.state.legionConversationTargets).toEqual({
+      'thread-c1': `app:operator:${channelId};messageid=root-1`,
+      'thread-c2': `app:operator:${channelId};messageid=root-2`,
+    });
+  });
+
+  it('handles /new on the channel thread key without calling communicate', async () => {
+    const s = setup([alice, channel]);
+    const key = `app:team-general:${channelId};messageid=msg-root`;
+    s.state.legionConversations[key] = 'old';
+    s.state.legionConversationTargets['old'] = key;
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), { activity: channelActivity('/new'), send });
+    expect(s.state.legionConversations[key]).toBeUndefined();
+    expect(s.state.legionConversationTargets['old']).toBeUndefined();
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
+  it('runs /pair as the typing human in a channel', async () => {
+    const s = setup([alice, channel]);
+    const code = rememberPendingPair(
+      s.state,
+      { appId: 'app', connector: 'teams-channel', externalId: '19:other@thread.tacv2' },
+      600,
+    );
+    await handleInbound(inboundDeps(s), {
+      activity: channelActivity(`/pair ${code} team-other`),
+      send: captureReply(),
+    });
+    expect(s.callTool).toHaveBeenCalledWith('alice', 'pair', {
+      participantId: 'team-other',
+      connector: 'teams-channel',
+      externalId: '19:other@thread.tacv2',
+    });
+    expect(s.state.pendingPairs[code]).toBeUndefined();
+  });
+
+  it('appends the default reply hint to the final channel text', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), { activity: channelActivity('hello'), send });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: 'Hi\n\nReply with @Assistant to continue this thread.',
+    }));
+  });
+
+  it('expands a custom reply hint and disables it with null', async () => {
+    const s = setup([alice, channel]);
+    const custom = captureReply();
+    await handleInbound(
+      inboundDeps(s, { channelReplyHint: 'Ping @{bot}.' }),
+      { activity: channelActivity('hello'), send: custom },
+    );
+    expect(custom).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: 'Hi\n\nPing @Assistant.',
+    }));
+
+    const disabled = captureReply();
+    await handleInbound(
+      inboundDeps(s, { channelReplyHint: null }),
+      { activity: channelActivity('hello'), send: disabled },
+    );
+    expect(disabled).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Hi' }));
   });
 });
