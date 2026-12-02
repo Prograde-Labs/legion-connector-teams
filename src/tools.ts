@@ -409,7 +409,7 @@ export function listConversationsTool(deps: TeamsToolDeps): Tool {
       properties: {
         conversationType: {
           type: 'string',
-          enum: ['personal', 'groupChat'],
+          enum: ['personal', 'groupChat', 'channel'],
         },
         limit: {
           type: 'integer',
@@ -421,7 +421,12 @@ export function listConversationsTool(deps: TeamsToolDeps): Tool {
     async execute(args: unknown, context: ToolContext): Promise<ToolResult> {
       const raw = (args ?? {}) as Record<string, unknown>;
       const type = raw.conversationType;
-      if (type !== undefined && type !== 'personal' && type !== 'groupChat') {
+      if (
+        type !== undefined &&
+        type !== 'personal' &&
+        type !== 'groupChat' &&
+        type !== 'channel'
+      ) {
         return fail(`teams__list_conversations: invalid conversationType '${String(type)}'`);
       }
       const limit =
@@ -447,6 +452,12 @@ export function listConversationsTool(deps: TeamsToolDeps): Tool {
           ...(record.externalId === undefined ? {} : { externalId: record.externalId }),
           ...(record.name === undefined ? {} : { name: record.name }),
           ...(record.displayName === undefined ? {} : { displayName: record.displayName }),
+          ...(record.channelId === undefined ? {} : { channelId: record.channelId }),
+          ...(record.channelName === undefined ? {} : { channelName: record.channelName }),
+          ...(record.channelType === undefined ? {} : { channelType: record.channelType }),
+          ...(record.teamId === undefined ? {} : { teamId: record.teamId }),
+          ...(record.teamName === undefined ? {} : { teamName: record.teamName }),
+          ...(record.rootMessageId === undefined ? {} : { rootMessageId: record.rootMessageId }),
           updatedAt: record.updatedAt,
         }));
 

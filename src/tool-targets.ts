@@ -80,6 +80,19 @@ export async function resolveConversationTarget(
     return fail(`participant '${participantId}' not found`);
   }
 
+  const channel = participant.identities?.find((item) => item.connector === 'teams-channel');
+  if (channel) {
+    const key = `${appId}:${participantId}:${channel.externalId}`;
+    const record = (deps.state.conversations[key] ??= {
+      conversationId: channel.externalId,
+      conversationType: 'channel',
+      externalId: channel.externalId,
+      channelId: channel.externalId,
+      updatedAt: new Date().toISOString(),
+    });
+    return succeed({ conversationId: record.conversationId, key });
+  }
+
   const group = participant.identities?.find((item) => item.connector === 'teams-group');
   if (group) {
     const key = `${appId}:${participantId}:${group.externalId}`;
