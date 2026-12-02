@@ -275,6 +275,7 @@ async function runTurn(args: {
         botAppId: deps.bot.appId,
         teamsConversationId: context.activity.conversation?.id,
         inboundActivityId: context.activity.id,
+        clientSecret: deps.bot.credentials.clientSecret,
       },
     });
 

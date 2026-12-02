@@ -20,6 +20,8 @@ export interface CommunicateLogContext {
   botAppId?: string;
   teamsConversationId?: string;
   inboundActivityId?: string;
+  /** Bot credentials, used only to redact error messages. */
+  clientSecret?: string;
 }
 
 export interface CommunicateDeps {
@@ -75,8 +77,15 @@ function headerValue(headers: unknown, name: string): string | undefined {
     const value = (get as (key: string) => unknown).call(headers, name);
     if (value !== undefined && value !== null) return String(value);
   }
-  const value = (headers as Record<string, unknown>)[name];
-  return value === undefined || value === null ? undefined : String(value);
+  const record = headers as Record<string, unknown>;
+  const direct = record[name];
+  if (direct !== undefined && direct !== null) return String(direct);
+  // Plain objects may carry differently-cased header names.
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(record)) {
+    if (key.toLowerCase() === lower && value !== undefined && value !== null) return String(value);
+  }
+  return undefined;
 }
 
 /** Teams returns Retry-After in seconds (or a date) and x-ms-retry-after-ms. */
@@ -135,7 +144,17 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   let errorSent = false;
   let failures = 0;
   let lastSendAt = 0;
+  let streaming = Boolean(deps.stream);
+  let lastDelivered: string | undefined;
   const tools = new Map<number, { name: string; args: string; displayedArgs?: string; activityId?: string }>();
+
+  const clearStreamText = (): void => {
+    try {
+      deps.stream?.clearText?.();
+    } catch {
+      // Clearing is best effort; a custom streamer must not abort the turn.
+    }
+  };
 
   const logFailure = (stage: string, error: unknown): void => {
     failures += 1;
@@ -146,7 +165,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       ` conversation=${context?.teamsConversationId ?? '-'}` +
       ` legionConversation=${deps.conversationId ?? '-'}` +
       ` inbound=${context?.inboundActivityId ?? '-'}` +
-      ` error=${describeError(error)}`,
+      ` error=${describeError(error, context?.clientSecret ? [context.clientSecret] : [])}`,
     );
   };
 
@@ -173,15 +192,15 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     }
   };
 
-  const reply = async (text: string): Promise<string | undefined> => {
+  const reply = async (text: string): Promise<{ ok: boolean; id?: string }> => {
     const activity = new MessageActivityInput(text);
     if (deps.options.aiLabel) activity.addAiGenerated();
     try {
       const sent = await sendWithRetry(activity);
-      return (sent as { id?: string } | undefined)?.id;
+      return { ok: true, id: (sent as { id?: string } | undefined)?.id };
     } catch (error) {
       logFailure('text send', error);
-      return undefined;
+      return { ok: false };
     }
   };
 
@@ -213,7 +232,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       } catch (error) {
         if (error instanceof StreamCloseTimeout) {
           // Discard buffered text so a late SDK finalize cannot duplicate it.
-          deps.stream!.clearText?.();
+          clearStreamText();
         }
         if (!isRetryable(error) || Date.now() >= deadline) throw error;
         const delay = retryAfterMs(error) ?? backoffMs(attempt);
@@ -228,22 +247,38 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     const text = current;
     current = '';
     if (!hasText(text)) {
-      if (text) deps.stream.clearText?.();
+      if (text && streaming) clearStreamText();
       return;
     }
     segments.push(text);
     // Minimal detail still segments so the final response can be selected,
     // but it never streams or closes a message.
     if (deps.options.maxDetail === 'minimal') return;
+    // After a failed close the SDK stream may still be settling; use plain
+    // sends for the rest of the turn so a stale close cannot take new text.
+    if (!streaming) {
+      const sent = await reply(text);
+      if (sent.ok) {
+        lastDelivered = text;
+        outboundActivityId = sent.id ?? outboundActivityId;
+      }
+      return;
+    }
     try {
       const sent = await closeWithRetry();
+      lastDelivered = text;
       outboundActivityId = sent?.id ?? outboundActivityId;
     } catch (error) {
+      streaming = false;
       logFailure('stream close', error);
       // The SDK keeps the failed cycle's text; discard it so the next segment
       // does not re-emit this segment's text.
-      deps.stream.clearText?.();
-      outboundActivityId = (await reply(text)) ?? outboundActivityId;
+      clearStreamText();
+      const sent = await reply(text);
+      if (sent.ok) {
+        lastDelivered = text;
+        outboundActivityId = sent.id ?? outboundActivityId;
+      }
     }
   };
 
@@ -274,16 +309,16 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         await flushSegment();
         await refreshToolCards();
         tools.clear();
-        if (deps.options.maxDetail !== 'minimal') deps.stream?.update('Thinking…');
+        if (streaming && deps.options.maxDetail !== 'minimal') deps.stream?.update('Thinking…');
         break;
       case 'text_delta':
         current += chunk.delta;
-        if (deps.options.maxDetail !== 'minimal') deps.stream?.emit(chunk.delta);
+        if (streaming && deps.options.maxDetail !== 'minimal') deps.stream?.emit(chunk.delta);
         break;
       case 'message_snapshot':
         current = chunk.content;
-        if (deps.options.maxDetail !== 'minimal' && deps.stream) {
-          deps.stream.clearText?.();
+        if (streaming && deps.options.maxDetail !== 'minimal' && deps.stream) {
+          clearStreamText();
           if (current) deps.stream.emit(current);
         }
         break;
@@ -291,7 +326,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         await flushSegment();
         if (deps.options.maxDetail === 'minimal') break;
         if (deps.options.toolDisplay === 'status') {
-          deps.stream?.update(`Calling ${chunk.name}…`);
+          if (streaming) deps.stream?.update(`Calling ${chunk.name}…`);
         } else if (deps.options.toolDisplay === 'cards') {
           await refreshToolCards();
           const sent = await sendCard(
@@ -315,7 +350,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         deps.stopTyping?.();
         await flushSegment();
         await refreshToolCards();
-        if (deps.options.maxDetail !== 'minimal' && final.status === 'pending_approval') {
+        if (streaming && deps.options.maxDetail !== 'minimal' && final.status === 'pending_approval') {
           deps.stream?.update('Awaiting approval…');
         }
         break;
@@ -354,12 +389,28 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
 
   if (deps.options.maxDetail === 'minimal') {
     const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1] ?? current;
-    if (hasText(text)) await reply(text);
+    if (hasText(text)) {
+      const sent = await reply(text);
+      if (sent.ok) {
+        lastDelivered = text;
+        outboundActivityId = sent.id ?? outboundActivityId;
+      }
+    }
   } else if (!deps.stream) {
     const text = hasText(current) ? current : finalResponse;
-    if (hasText(text)) await reply(text);
-  } else if (hasText(finalResponse) && finalResponse !== segments[segments.length - 1]) {
-    await reply(finalResponse);
+    if (hasText(text)) {
+      const sent = await reply(text);
+      if (sent.ok) {
+        lastDelivered = text;
+        outboundActivityId = sent.id ?? outboundActivityId;
+      }
+    }
+  } else if (hasText(finalResponse) && finalResponse !== lastDelivered) {
+    const sent = await reply(finalResponse);
+    if (sent.ok) {
+      lastDelivered = finalResponse;
+      outboundActivityId = sent.id ?? outboundActivityId;
+    }
   }
 
   if (final?.status === 'pending_approval') {

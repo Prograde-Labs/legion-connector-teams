@@ -226,18 +226,23 @@ Updated 2026-12-02 after issue #8 (Teams `429` during segmented streaming).
   are retried with backoff, honoring `Retry-After` and `x-ms-retry-after-ms`,
   until `streamRetryWindowMs` (default 60s) is exhausted. Other 4xx errors
   and plain programming errors are not retried.
+- After any failed close, native streaming is disabled for the rest of the
+  turn: later `text_delta`/`message_snapshot` chunks are not emitted and
+  later segments go out as plain sends. This stops a stale SDK close (still
+  running after our timeout) from consuming the next segment's text.
 - A failed segment logs `[teams] stream close failed` with the bot app id,
   Teams conversation id, Legion conversation id, inbound activity id, and a
-  sanitized error (no `Bearer` token). At the end of the turn, one
-  `[teams] delivery failures=<n> legionMessageId=<id>` line follows when the
-  reply's `storedMessageId` is known.
+  sanitized error (no `Bearer` token or bot client secret). At the end of the
+  turn, one `[teams] delivery failures=<n> legionMessageId=<id>` line
+  follows, using `-` when the reply's `storedMessageId` is unknown.
 - The fallback is one ordinary `send` of the segment with the AI label; it is
   also retried, and its activity id becomes `outboundActivityId` when it
   succeeds. A failed fallback logs and the turn continues.
 - Our own sends (segment closes, cards, text) are paced by
   `segmentPacingMs` (default 1s; `0` disables) to keep the burst inside
   Teams' per-conversation limits.
-- Card send/update failure: unchanged; `sendCard()` logs and returns undefined.
+- Card sends and updates use the same pacing and retry; a failure logs and
+  `sendCard()` returns undefined.
 - Stream errors: flush the current text first, then report the error.
 - Empty or whitespace-only segments never create messages.
 
@@ -318,6 +323,13 @@ Use the live Teams example:
   it, `clearText()` normally prevents a duplicate final message. A close
   already in its final `sendWithRetry` when the timeout fires could still
   duplicate that segment; the fallback is preferred to losing the text.
+  Disabling native streaming for the rest of the turn prevents a stale close
+  from picking up later segments.
+- **Turn budget:** a throttled segment can spend `streamRetryWindowMs` on the
+  close plus another `streamRetryWindowMs` on the fallback, and the inbound
+  handler awaits the whole turn. Teams may retry the inbound activity if the
+  webhook response takes too long; a total turn budget is a possible
+  follow-up.
 
 ## 8. Follow-ups
 
