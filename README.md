@@ -1,6 +1,6 @@
 # Legion Microsoft Teams connector
 
-The Teams connector exposes [Legion](https://github.com/Prograde-Labs/legion) participants as individual Teams bots for personal 1:1 chats and group chats. It supports text, conversation continuity, pairing, and approval cards. Team channels are not supported yet. Messages, installs, and approval actions must report the tenant configured in the bot's credentials.
+The Teams connector exposes [Legion](https://github.com/Prograde-Labs/legion) participants as individual Teams bots for personal 1:1 chats, group chats, and standard team channels. It supports text, conversation continuity, pairing, approval cards, and channel threads. Private and shared channels are not supported. Messages, installs, and approval actions must report the tenant configured in the bot's credentials.
 
 ## Prerequisites and installation
 
@@ -57,6 +57,8 @@ Options and defaults:
 | `fallbackUserId` | unset | Required for `fallback`. |
 | `groupChats` | `true` | Enable group-chat participation. |
 | `groupSenderPrefix` | `"[{name}]: {message}"` | Sender prefix for group messages; `null` disables it and the template must contain `{message}`. |
+| `channels` | `true` | Enable standard team-channel participation. |
+| `channelReplyHint` | `"Reply with @{bot} to continue this thread."` | Suffix appended to the final text of channel turns; `{bot}` expands to the bot name, and `null` disables it. |
 | `provisionerId` | `operator` | Caller for auto-provisioning `create_user` or `modify_user`. |
 | `pairingParticipantId` | unset | Caller for `pair`; defaults to the sender, or the provisioner during auto-provisioning. |
 | `pairingTtlSeconds` | `600` | Pairing code lifetime. |
@@ -75,7 +77,7 @@ Options and defaults:
 | `maxCardBytes` | `28000` | Maximum serialized Adaptive Card size accepted by `teams__send_card` and `teams__update_card`. |
 | `compaction` | unset | `{ agentId, instruction? }` for `/compact`; `agentId` is the summarizer agent and `instruction` overrides the default summarization instruction. |
 
-HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 and group chats; team channels are not supported. Teams allows one open stream per chat, so inbound turns are serialized per conversation. Each agent text block streams as its own message: narration before a tool call is committed before the tool card or status, and the final answer is a separate message. All segments reply to the original inbound activity. Segment sends are paced, retried on `429`, `412`, `502`, `503`, `504`, and transport errors (honoring `Retry-After`), and fall back to one plain labeled message if a segment still fails, so text is not lost; after a failed close the rest of the turn uses plain sends. Failures are logged with the bot, Teams conversation, Legion conversation, inbound activity, and Legion message id. With `maxDetail: "minimal"`, only the final response is sent.
+HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 chats, group chats, and standard team channels. Channel turns are serialized per thread. Teams allows one open stream per chat, so inbound turns are serialized per conversation. Each agent text block streams as its own message: narration before a tool call is committed before the tool card or status, and the final answer is a separate message. All segments reply to the original inbound activity. Segment sends are paced, retried on `429`, `412`, `502`, `503`, `504`, and transport errors (honoring `Retry-After`), and fall back to one plain labeled message if a segment still fails, so text is not lost; after a failed close the rest of the turn uses plain sends. Failures are logged with the bot, Teams conversation, Legion conversation, inbound activity, and Legion message id. With `maxDetail: "minimal"`, only the final response is sent.
 
 ## Identity and credentials
 
@@ -100,17 +102,21 @@ Commands fail closed when a grant is missing: the core tool error appears in the
 
 Group chats are modelled as one Legion `user` participant with a `teams-group` identity whose `externalId` is the Teams conversation ID. The group uses the same `unknownUserPolicy` as personal chats. With `auto-provision`, the participant ID is `teams-group-<name>-<hash>`; unnamed groups use `Teams group <hash>`. Group messages are prefixed with the sender's name by default. `/new`, `/switch`, `/compact`, `/context`, and `/whoami` act on the group, while `/pair` runs as the registered human who typed it. Replies are routed back through the Legion conversation target map, so a fallback participant paired to several groups still answers in the originating group.
 
+Standard team channels are modelled as one Legion `user` participant with a `teams-channel` identity whose `externalId` is `channelData.channel.id`. Each channel thread is a separate Legion conversation keyed by the channel ID and the thread root message ID. The connector does not request RSC, so Teams delivers only channel messages that @mention the bot; a channel reply ends with `channelReplyHint` so users know to @mention the bot again. Card buttons and other invokes reach the bot without an @mention. Private and shared channels are rejected; only standard channels are supported. With `auto-provision`, the participant ID is `teams-channel-<channel-name>-<hash>` and the display name is `#<channel> (<team>)`.
+
 Fallback maps unknown users to one shared Legion participant (`fallbackUserId`) but keeps a separate conversation and Legion thread per Teams sender, and a separate conversation per group, so fallback conversations may now be groups as well as personal chats. Proactive delivery is best effort: the Legion conversation target map takes precedence, then an exact participant route; otherwise the bot sends to the most recently active personal fallback chat (group records are excluded from that scan). It cannot reliably target a particular fallback sender, so avoid using shared fallback for private proactive messages. Proactive failures are no longer silent: failed sends are logged; both `failed` and `not-reachable` are returned to the initiating `communicate` call with a sanitized reason, and thread learning for outbound-initiated conversations is on by default (`learnOutboundThread: true`). An unresolved group cannot run `/pair` from inside itself; its pairing code must be redeemed from another chat with the same bot.
 
 ## Outbound initiation
 
 A participant that owns a `teams-bot` identity can start a conversation with an
 existing Teams participant using `communicate({ to, message })`. The target must
-already exist in the collective with a `teams` (personal) or `teams-group`
-(group chat) identity. The connector reports `delivered`, `not-reachable`, or
-`failed`; `accepted` is part of the core contract but Teams never emits it. A
-failed send makes the synchronous `communicate` call return an error with a
-sanitized reason.
+already exist in the collective with a `teams` (personal), `teams-group` (group
+chat), or `teams-channel` (standard channel) identity. A new proactive channel
+message starts a top-level post in the channel; if the Legion conversation is
+mapped to a channel thread, the message is delivered into that thread. The
+connector reports `delivered`, `not-reachable`, or `failed`; `accepted` is part of
+the core contract but Teams never emits it. A failed send makes the synchronous
+`communicate` call return an error with a sanitized reason.
 
 On a successful send the connector records the Legion conversation as the chat's
 current thread by default (`learnOutboundThread: true`), so the Teams user's next
@@ -118,16 +124,18 @@ reply continues that conversation. Set `learnOutboundThread: false` to keep the
 previous thread; the conversation target map is still updated. Cold outreach,
 rosters, retries, and delivery receipts are not supported yet.
 
+Cold outreach to a channel requires the channel participant to already exist with a `teams-channel` identity. It is created by the first @mention (pairing or auto-provision) or by manual pairing. Proactive messages before the first mention are best-effort and depend on the bot being installed in the team.
+
 ## Tools
 
 The connector contributes four Teams tools (controlled by the `tools` option):
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
-| `teams__send_card` | `card` (required Adaptive Card object, schema 1.4+), exactly one of `participantId` or `conversationId`, optional `fallbackText`, optional `aiLabel`, optional `buttons` | Send an Adaptive Card. Cards larger than `maxCardBytes` are rejected. Buttons run granted tools as the clicking user. Returns the conversation and activity IDs. |
+| `teams__send_card` | `card` (required Adaptive Card object, schema 1.4+), exactly one of `participantId` or `conversationId`, optional `fallbackText`, optional `aiLabel`, optional `buttons` | Send an Adaptive Card. A `teams-channel` `participantId` starts a top-level channel post; a recorded channel thread `conversationId` posts into that thread. Cards larger than `maxCardBytes` are rejected. Buttons run granted tools as the clicking user. Returns the conversation and activity IDs. |
 | `teams__update_card` | `messageId` (required Legion message id or Teams activity id), optional `conversationId`, `card` (required complete Adaptive Card object, schema 1.4+), optional `fallbackText`, optional `aiLabel`, optional `buttons` | Replace the card on an existing message the caller's bot sent. The supplied card is the complete card: text, summary, and actions not present are removed. With `buttons`, the card's existing actions plus the new buttons must total at most 6. Cards larger than `maxCardBytes` are rejected. Returns the conversation and activity IDs. |
 | `teams__post_reaction` | `messageId` (required), `reaction` (required, e.g. `like`, `heart`, `1f440_eyes`, `launch`), optional `conversationId`, optional `remove` | Add or, with `remove: true`, remove an emoji reaction on a message. |
-| `teams__list_conversations` | optional `conversationType` (`personal` or `groupChat`), optional `limit` (1–200, default 50) | List the Teams conversations known to the caller's bot, most recently updated first. |
+| `teams__list_conversations` | optional `conversationType` (`personal`, `groupChat`, or `channel`), optional `limit` (1–200, default 50) | List the Teams conversations known to the caller's bot, most recently updated first. Channel records include `channelId`, `channelName`, `channelType`, `teamId`, `teamName`, and `rootMessageId` when present. |
 
 **Visibility is fail-closed.** The tools are registered in Legion's global registry but are hidden from an LLM unless the participant's `tools` map grants them. There are no automatic grants. To grant all four:
 
@@ -254,6 +262,7 @@ card.
 - `/pair <code> <participant-id>` — pair a pending identity; in a group chat it runs as the registered human who typed it.
 - `/whoami` — show the current participant, chat, sender, and bot app.
 - `/help` — list commands.
+- In a channel, `/new`, `/switch`, `/compact`, and `/context` act on the current channel thread; `/pair` runs as the registered human who typed it.
 
 ## Provisioning
 
@@ -274,7 +283,7 @@ Use `--force` to register a new bot and replace the identity in the participant 
 
 Install each generated app manually in Teams using the printed install link or package. If SecretStore setup fails after app creation, credentials remain in the environment file; follow the script's recovery message before rerunning to avoid duplicate registrations.
 
-The manifest is version `1.1.0` and includes a `commandLists` entry for personal and group chats. Existing installs do not show the command list until the app package is updated in Teams; rerun the provisioning script for each bot and upload or update the generated package.
+The manifest is version `1.2.0` and includes `personal`, `groupChat`, and `team` scopes for both the bot and its command list. It declares no RSC permissions. Existing installs must be re-uploaded or upgraded to gain the `team` scope and become installable in a team; rerun the provisioning script for each bot and upload or update the generated package.
 
 ## Testing
 
