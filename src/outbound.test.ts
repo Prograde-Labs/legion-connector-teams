@@ -463,6 +463,84 @@ describe('deliverMessage', () => {
     } finally { log.mockRestore(); }
   });
 
+  it('posts a new top-level message to a channel participant', async () => {
+    const s = setup(
+      [
+        { id: 'assistant', name: 'Assistant', type: 'agent', tools: {},
+          identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        { id: 'team-general', name: 'General', type: 'user', tools: {},
+          identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }] },
+      ],
+    );
+    await deliverMessage(
+      { collective: s.collective, state: s.state as never, stateStore: { save: s.save } as never,
+        apps: s.apps as never, options: resolveOptions({ stateDir: '/tmp/x' }) },
+      { senderId: 'assistant', recipientId: 'team-general', conversationId: 'legion-1', content: 'hello' },
+    );
+    expect(s.send).toHaveBeenLastCalledWith(
+      '19:channel@thread.tacv2',
+      expect.objectContaining({ text: 'hello' }),
+    );
+    expect(s.state.conversations['app:team-general:19:channel@thread.tacv2']).toMatchObject({
+      conversationId: '19:channel@thread.tacv2',
+      conversationType: 'channel',
+      externalId: '19:channel@thread.tacv2',
+      channelId: '19:channel@thread.tacv2',
+    });
+  });
+
+  it('delivers a mapped channel conversation into its thread', async () => {
+    const threadId = '19:channel@thread.tacv2;messageid=root';
+    const s = setup(
+      [
+        { id: 'assistant', name: 'Assistant', type: 'agent', tools: {},
+          identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        { id: 'team-general', name: 'General', type: 'user', tools: {},
+          identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }] },
+      ],
+      {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: '19:channel@thread.tacv2',
+          channelId: '19:channel@thread.tacv2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      },
+    );
+    s.state.legionConversationTargets['legion-1'] = `app:team-general:${threadId}`;
+    await deliverMessage(
+      { collective: s.collective, state: s.state as never, stateStore: { save: s.save } as never,
+        apps: s.apps as never, options: resolveOptions({ stateDir: '/tmp/x' }) },
+      { senderId: 'assistant', recipientId: 'team-general', conversationId: 'legion-1', content: 'hello' },
+    );
+    expect(s.send).toHaveBeenLastCalledWith(threadId, expect.objectContaining({ text: 'hello' }));
+  });
+
+  it('prefers a channel identity over a group identity', async () => {
+    const s = setup(
+      [
+        { id: 'assistant', name: 'Assistant', type: 'agent', tools: {},
+          identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        { id: 'team-general', name: 'General', type: 'user', tools: {},
+          identities: [
+            { connector: 'teams-group', externalId: '19:group@thread.v2' },
+            { connector: 'teams-channel', externalId: '19:channel@thread.tacv2' },
+          ] },
+      ],
+    );
+    await deliverMessage(
+      { collective: s.collective, state: s.state as never, stateStore: { save: s.save } as never,
+        apps: s.apps as never, options: resolveOptions({ stateDir: '/tmp/x' }) },
+      { senderId: 'assistant', recipientId: 'team-general', conversationId: 'legion-1', content: 'hello' },
+    );
+    expect(s.send).toHaveBeenLastCalledWith(
+      '19:channel@thread.tacv2',
+      expect.objectContaining({ text: 'hello' }),
+    );
+    expect(s.state.conversations['app:team-general:19:channel@thread.tacv2']).toBeDefined();
+  });
+
 });
 
 describe('deliverMessage message records', () => {

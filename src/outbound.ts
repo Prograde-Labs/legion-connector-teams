@@ -76,8 +76,20 @@ export async function deliverMessage(
   }
 
   if (!record) {
+    const channelIdentity = recipient?.identities?.find((i) => i.connector === 'teams-channel');
     const groupIdentity = recipient?.identities?.find((i) => i.connector === 'teams-group');
-    if (groupIdentity) {
+    if (channelIdentity) {
+      const key = `${appId}:${message.recipientId}:${channelIdentity.externalId}`;
+      record = deps.state.conversations[key] ?? {
+        conversationId: channelIdentity.externalId,
+        conversationType: 'channel',
+        externalId: channelIdentity.externalId,
+        channelId: channelIdentity.externalId,
+        updatedAt: new Date().toISOString(),
+      };
+      deps.state.conversations[key] = record;
+      recordKey = key;
+    } else if (groupIdentity) {
       const key = `${appId}:${message.recipientId}:${groupIdentity.externalId}`;
       record = deps.state.conversations[key] ?? {
         conversationId: groupIdentity.externalId,
