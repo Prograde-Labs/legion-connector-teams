@@ -219,6 +219,109 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
   };
 }
 
+export function updateCardTool(deps: TeamsToolDeps): Tool {
+  return {
+    name: 'teams__update_card',
+    description:
+      "Replace the Adaptive Card on an existing Teams message through the caller's Teams bot. " +
+      'The supplied card is the complete card; optional buttons run granted tools as the clicking user.',
+    parameters: {
+      type: 'object',
+      properties: {
+        messageId: {
+          type: 'string',
+          description: 'Legion message id or Teams activity id, e.g. the activityId from teams__send_card',
+        },
+        conversationId: {
+          type: 'string',
+          description:
+            'Raw Teams conversation id; required when messageId is an activity id the connector has not recorded',
+        },
+        card: {
+          type: 'object',
+          description: 'Complete Adaptive Card JSON (schema version 1.4 or later)',
+        },
+        buttons: {
+          type: 'array',
+          description: 'Optional tool buttons. Each runs a granted tool as the clicking user.',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              tool: { type: 'string' },
+              args: { type: 'object' },
+              resultCard: { type: 'object' },
+            },
+            required: ['title', 'tool'],
+          },
+        },
+        fallbackText: {
+          type: 'string',
+          description: 'Plain-text summary shown when the card cannot render',
+        },
+        aiLabel: {
+          type: 'boolean',
+          description: 'Mark the message as AI-generated',
+        },
+      },
+      required: ['messageId', 'card'],
+    },
+    async execute(args: unknown, context: ToolContext): Promise<ToolResult> {
+      const raw = (args ?? {}) as Record<string, unknown>;
+      const card = raw.card;
+      if (typeof card !== 'object' || card === null || Array.isArray(card)) {
+        return fail('teams__update_card: card must be an object');
+      }
+
+      const messageId = typeof raw.messageId === 'string' ? raw.messageId.trim() : '';
+      if (!messageId) return fail('teams__update_card: messageId is required');
+
+      const conversationId =
+        typeof raw.conversationId === 'string' && raw.conversationId.trim()
+          ? raw.conversationId.trim()
+          : undefined;
+
+      const caller = resolveCallerBot(deps, context.participant.id);
+      if (!caller.ok) return fail(caller.error);
+
+      const target = resolveMessageTarget(deps, caller.value.appId, {
+        messageId,
+        conversationId,
+        direction: 'outbound',
+      });
+      if (!target.ok) return fail(target.error);
+
+      const prepared = prepareCard(
+        card as Record<string, unknown>,
+        raw.buttons,
+        deps.options.maxCardBytes,
+      );
+      if (!prepared.ok) return fail(`teams__update_card: ${prepared.error}`);
+
+      const activity =
+        typeof raw.fallbackText === 'string' && raw.fallbackText.trim()
+          ? new MessageActivityInput('', { summary: raw.fallbackText })
+          : new MessageActivityInput();
+      activity.addCard('adaptive', prepared.card as unknown as IAdaptiveCard);
+      activity.withId(target.value.activityId);
+
+      const aiLabel = typeof raw.aiLabel === 'boolean' ? raw.aiLabel : deps.options.aiLabel;
+      if (aiLabel) activity.addAiGenerated();
+
+      try {
+        await caller.value.app.send(target.value.conversationId, activity);
+      } catch (error) {
+        return fail(`teams__update_card: ${describeError(error)}`);
+      }
+
+      return ok({
+        conversationId: target.value.conversationId,
+        activityId: target.value.activityId,
+      });
+    },
+  };
+}
+
 export function postReactionTool(deps: TeamsToolDeps): Tool {
   return {
     name: 'teams__post_reaction',
@@ -354,7 +457,10 @@ export function listConversationsTool(deps: TeamsToolDeps): Tool {
 
 export function buildTeamsTools(deps: TeamsToolDeps): AnyTool[] {
   const tools: AnyTool[] = [];
-  if (deps.options.tools.has('cards')) tools.push(sendCardTool(deps));
+  if (deps.options.tools.has('cards')) {
+    tools.push(sendCardTool(deps));
+    tools.push(updateCardTool(deps));
+  }
   if (deps.options.tools.has('reactions')) tools.push(postReactionTool(deps));
   if (deps.options.tools.has('list')) tools.push(listConversationsTool(deps));
   return tools;
