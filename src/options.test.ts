@@ -106,3 +106,39 @@ describe('resolveOptions compaction', () => {
       .toThrow(/compaction/);
   });
 });
+
+describe('resolveOptions stream resilience', () => {
+  it('defaults pacing, close timeout and retry window', () => {
+    const options = resolveOptions({ stateDir: '/tmp/x' });
+    expect(options.segmentPacingMs).toBe(1000);
+    expect(options.streamCloseTimeoutMs).toBe(10000);
+    expect(options.streamRetryWindowMs).toBe(60000);
+  });
+
+  it('accepts zero pacing to disable it', () => {
+    expect(resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }).segmentPacingMs).toBe(0);
+  });
+
+  it('accepts overrides', () => {
+    const options = resolveOptions({
+      stateDir: '/tmp/x',
+      segmentPacingMs: 250,
+      streamCloseTimeoutMs: 5000,
+      streamRetryWindowMs: 30000,
+    });
+    expect(options.segmentPacingMs).toBe(250);
+    expect(options.streamCloseTimeoutMs).toBe(5000);
+    expect(options.streamRetryWindowMs).toBe(30000);
+  });
+
+  it('rejects negative or non-integer values', () => {
+    expect(() => resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: -1 }))
+      .toThrow(/segmentPacingMs/);
+    expect(() => resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 1.5 }))
+      .toThrow(/segmentPacingMs/);
+    expect(() => resolveOptions({ stateDir: '/tmp/x', streamCloseTimeoutMs: 0 }))
+      .toThrow(/streamCloseTimeoutMs/);
+    expect(() => resolveOptions({ stateDir: '/tmp/x', streamRetryWindowMs: -5 }))
+      .toThrow(/streamRetryWindowMs/);
+  });
+});

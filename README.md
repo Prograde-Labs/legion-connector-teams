@@ -65,6 +65,9 @@ Options and defaults:
 | `aiLabel` | `true` | Label outgoing messages as AI-generated. |
 | `feedback` | `false` | Reserved for future use. |
 | `typingIntervalMs` | `4000` | Typing interval; `0` disables it. |
+| `segmentPacingMs` | `1000` | Minimum gap between stream segment closes and card/text sends; `0` disables pacing. |
+| `streamCloseTimeoutMs` | `10000` | How long one stream close may run before the segment falls back to a plain message. |
+| `streamRetryWindowMs` | `60000` | How long retryable sends and closes are retried, honoring `Retry-After`, before falling back. |
 | `maxMessageChars` | `20000` | Outbound message chunk size. |
 | `learnOutboundThread` | `true` | Record an outbound-initiated Legion conversation as the chat's current thread, so the Teams reply continues it. |
 | `tools` | all three (`cards`, `reactions`, `list`) | Which Teams tools the connector contributes: an array subset of `cards`, `reactions`, `list`, or `false` to contribute none. |
@@ -72,7 +75,7 @@ Options and defaults:
 | `maxCardBytes` | `28000` | Maximum serialized Adaptive Card size accepted by `teams__send_card` and `teams__update_card`. |
 | `compaction` | unset | `{ agentId, instruction? }` for `/compact`; `agentId` is the summarizer agent and `instruction` overrides the default summarization instruction. |
 
-HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 and group chats; team channels are not supported. Teams allows one open stream per chat, so inbound turns are serialized per conversation. Each agent text block streams as its own message: narration before a tool call is committed before the tool card or status, and the final answer is a separate message. All segments reply to the original inbound activity. With `maxDetail: "minimal"`, only the final response is sent.
+HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 and group chats; team channels are not supported. Teams allows one open stream per chat, so inbound turns are serialized per conversation. Each agent text block streams as its own message: narration before a tool call is committed before the tool card or status, and the final answer is a separate message. All segments reply to the original inbound activity. Segment sends are paced, retried on `429`, `412`, `502`, `503`, `504`, and transport errors (honoring `Retry-After`), and fall back to one plain labeled message if a segment still fails, so text is not lost; after a failed close the rest of the turn uses plain sends. Failures are logged with the bot, Teams conversation, Legion conversation, inbound activity, and Legion message id. With `maxDetail: "minimal"`, only the final response is sent.
 
 ## Identity and credentials
 
