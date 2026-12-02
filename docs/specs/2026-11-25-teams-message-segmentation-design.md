@@ -80,6 +80,10 @@ boundaries.
 | No streamer available | One labeled fallback message containing all text | Production always supplies `context.stream`; preserve the current fallback for tests/mocks |
 | `outboundActivityId` | Id of the last successfully closed text segment | Preserves reply targeting for the final answer |
 | Close failure | Log, send that segment through the labeled plain-text path, continue | Avoid losing already-generated text |
+| Throttled segment (`429`) | Retry honoring `Retry-After` for up to `streamRetryWindowMs` (default 60s), then fall back | The SDK's retry is ~7.5s and ignores `Retry-After`; Teams throttles per conversation |
+| `close()` resolves `undefined` | Treat as failure and fall back | The SDK resolves `undefined` when it never received a message id; the old code treated that as success and dropped the text |
+| Hung `close()` | Race against `streamCloseTimeoutMs` (default 10s), `clearText()`, then fall back | Avoid the SDK's 30s wait and a late duplicate |
+| Segment pacing | At least `segmentPacingMs` (default 1s) between segment closes and card/text sends | Keeps segmentation inside Teams' per-conversation rate windows |
 | Tool status (`status` mode) | Close text, then `stream.update('Calling <tool>…')` | The status is a typing indicator for the next message, not part of the previous message |
 | Pending approval | Finalize text, then update `Awaiting approval…`, then send approval cards | The resumed reply already arrives as a separate message |
 
@@ -210,8 +214,29 @@ not recorded, matching current behavior.
 
 ### Failure behavior
 
-- `stream.close()` failure: log a fixed message (no payload/credentials), send
-  the segment via `reply()` with the AI label, and continue.
+Updated 2026-12-02 after issue #8 (Teams `429` during segmented streaming).
+
+- Every segment close is raced against `streamCloseTimeoutMs` (default 10s).
+  On timeout, `clearText()` discards the SDK's buffered text (so a late
+  finalize cannot duplicate it) and the segment falls back.
+- A close that resolves `undefined` is a failure. The SDK resolves `undefined`
+  when it never received a message id; treat it as a failed segment rather
+  than a success.
+- Retryable errors (`429`, `412`, `502`, `503`, `504`, and transport errors)
+  are retried with backoff, honoring `Retry-After` and `x-ms-retry-after-ms`,
+  until `streamRetryWindowMs` (default 60s) is exhausted. Other 4xx errors
+  and plain programming errors are not retried.
+- A failed segment logs `[teams] stream close failed` with the bot app id,
+  Teams conversation id, Legion conversation id, inbound activity id, and a
+  sanitized error (no `Bearer` token). At the end of the turn, one
+  `[teams] delivery failures=<n> legionMessageId=<id>` line follows when the
+  reply's `storedMessageId` is known.
+- The fallback is one ordinary `send` of the segment with the AI label; it is
+  also retried, and its activity id becomes `outboundActivityId` when it
+  succeeds. A failed fallback logs and the turn continues.
+- Our own sends (segment closes, cards, text) are paced by
+  `segmentPacingMs` (default 1s; `0` disables) to keep the burst inside
+  Teams' per-conversation limits.
 - Card send/update failure: unchanged; `sendCard()` logs and returns undefined.
 - Stream errors: flush the current text first, then report the error.
 - Empty or whitespace-only segments never create messages.
@@ -241,6 +266,16 @@ Cases:
 9. `outboundActivityId` is the id of the last text message.
 10. A close failure falls back to a labeled plain-text message and the turn
     continues.
+11. A close that resolves `undefined` falls back, clears the buffered text,
+    and returns the fallback activity id.
+12. A `429` close is retried with `Retry-After`; a non-retryable `403` falls
+    back immediately.
+13. A hung close times out, falls back, and clears the buffered text; a
+    throttled fallback send is retried instead of aborting the turn.
+14. Failure logs carry the bot, Teams conversation, Legion conversation,
+    inbound activity, and (at end of turn) the Legion message id, without
+    leaking credentials.
+15. Consecutive segment closes are spaced by `segmentPacingMs`.
 
 ### Integration/live test
 
@@ -276,6 +311,13 @@ Use the live Teams example:
 - **Approval status cycle:** `update('Awaiting approval…')` after the final text
   close opens a typing-only stream cycle. The next inbound turn uses a new
   activity context and streamer, as it does today.
+- **Pacing latency:** `segmentPacingMs` (default 1s) adds a small delay
+  between segments; a turn with many tool calls is slower but stays inside
+  Teams' per-conversation rate windows. Set it to `0` to disable pacing.
+- **Timeout duplicate risk:** if a close times out and the SDK later completes
+  it, `clearText()` normally prevents a duplicate final message. A close
+  already in its final `sendWithRetry` when the timeout fires could still
+  duplicate that segment; the fallback is preferred to losing the text.
 
 ## 8. Follow-ups
 

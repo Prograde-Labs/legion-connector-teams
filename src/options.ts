@@ -29,6 +29,9 @@ export interface TeamsConnectorOptions {
   aiLabel?: boolean;
   feedback?: boolean;
   typingIntervalMs?: number;
+  segmentPacingMs?: number;
+  streamCloseTimeoutMs?: number;
+  streamRetryWindowMs?: number;
   maxMessageChars?: number;
   groupChats?: boolean;
   groupSenderPrefix?: string | null;
@@ -57,6 +60,9 @@ export interface ResolvedOptions {
   aiLabel: boolean;
   feedback: boolean;
   typingIntervalMs: number;
+  segmentPacingMs: number;
+  streamCloseTimeoutMs: number;
+  streamRetryWindowMs: number;
   maxMessageChars: number;
   groupChats: boolean;
   groupSenderPrefix: string | null;
@@ -84,6 +90,14 @@ function positiveInteger(value: number | undefined, fallback: number, field: str
   if (value === undefined) return fallback;
   if (!Number.isInteger(value) || value <= 0) {
     throw new Error(`${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function nonNegativeInteger(value: number | undefined, fallback: number, field: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`${field} must be a non-negative integer`);
   }
   return value;
 }
@@ -133,6 +147,9 @@ export function resolveOptions(options: TeamsConnectorOptions): ResolvedOptions 
     aiLabel: options.aiLabel ?? true,
     feedback: options.feedback ?? false,
     typingIntervalMs: options.typingIntervalMs ?? 4000,
+    segmentPacingMs: nonNegativeInteger(options.segmentPacingMs, 1000, 'segmentPacingMs'),
+    streamCloseTimeoutMs: positiveInteger(options.streamCloseTimeoutMs, 10000, 'streamCloseTimeoutMs'),
+    streamRetryWindowMs: positiveInteger(options.streamRetryWindowMs, 60000, 'streamRetryWindowMs'),
     maxMessageChars: options.maxMessageChars ?? 20000,
     groupChats: options.groupChats ?? true,
     groupSenderPrefix,

@@ -271,6 +271,11 @@ async function runTurn(args: {
       stream: context.stream,
       send: (activity) => context.send(activity),
       stopTyping,
+      logContext: {
+        botAppId: deps.bot.appId,
+        teamsConversationId: context.activity.conversation?.id,
+        inboundActivityId: context.activity.id,
+      },
     });
 
     const { conversationId, storedMessageId, outboundActivityId } = turn;

@@ -1,16 +1,25 @@
 // src/communicate.ts
 import type { ConnectorContext, StreamChunk, ToolResult } from '@legion-collective/core';
 import { MessageActivityInput } from '@microsoft/teams.api';
+import { describeError } from './errors.js';
 import type { ResolvedOptions } from './options.js';
-import { approvalCard, sendText, toolCard, type ApprovalRequest } from './render.js';
+import { approvalCard, toolCard, type ApprovalRequest } from './render.js';
 
 const MAX_TOOL_CARD_ARGS = 500;
+const MAX_BACKOFF_MS = 5000;
 
 export interface TeamsStreamer {
   emit(activity: MessageActivityInput | string): void;
   update(text: string): void;
   clearText?(): void;
   close(): Promise<{ id?: string } | undefined>;
+}
+
+/** Identity used when a Teams delivery fails; none of these are secrets. */
+export interface CommunicateLogContext {
+  botAppId?: string;
+  teamsConversationId?: string;
+  inboundActivityId?: string;
 }
 
 export interface CommunicateDeps {
@@ -24,10 +33,84 @@ export interface CommunicateDeps {
   send: (activity: MessageActivityInput) => Promise<unknown>;
   /** Stop the caller's periodic typing indicator before the final message. */
   stopTyping?: () => void;
+  /** Teams identity for failure logs. */
+  logContext?: CommunicateLogContext;
 }
 
 const hasText = (text: string | undefined): text is string =>
   typeof text === 'string' && text.trim().length > 0;
+
+/** A stream close that produced no activity is a failure, not an empty message. */
+class StreamCloseFailure extends Error {
+  readonly retryable = false;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'StreamCloseFailure';
+  }
+}
+
+/** The SDK's close can wait 30s when it never received a message id. */
+class StreamCloseTimeout extends StreamCloseFailure {
+  constructor(ms: number) {
+    super(`stream close exceeded ${ms} ms`);
+    this.name = 'StreamCloseTimeout';
+  }
+}
+
+const sleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+function errorResponse(error: unknown): { status?: number; headers?: unknown } | undefined {
+  if (typeof error !== 'object' || error === null) return undefined;
+  const response = (error as { response?: unknown }).response;
+  if (typeof response !== 'object' || response === null) return undefined;
+  return response as { status?: number; headers?: unknown };
+}
+
+function headerValue(headers: unknown, name: string): string | undefined {
+  if (typeof headers !== 'object' || headers === null) return undefined;
+  const get = (headers as { get?: unknown }).get;
+  if (typeof get === 'function') {
+    const value = (get as (key: string) => unknown).call(headers, name);
+    if (value !== undefined && value !== null) return String(value);
+  }
+  const value = (headers as Record<string, unknown>)[name];
+  return value === undefined || value === null ? undefined : String(value);
+}
+
+/** Teams returns Retry-After in seconds (or a date) and x-ms-retry-after-ms. */
+function retryAfterMs(error: unknown): number | undefined {
+  const headers = errorResponse(error)?.headers;
+  const explicitMs = headerValue(headers, 'x-ms-retry-after-ms');
+  if (explicitMs !== undefined) {
+    const ms = Number(explicitMs);
+    if (Number.isFinite(ms)) return Math.max(0, ms);
+  }
+  const retryAfter = headerValue(headers, 'retry-after');
+  if (retryAfter === undefined) return undefined;
+  const seconds = Number(retryAfter);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const date = Date.parse(retryAfter);
+  if (Number.isFinite(date)) return Math.max(0, date - Date.now());
+  return undefined;
+}
+
+function isRetryable(error: unknown): boolean {
+  if ((error as { retryable?: boolean } | null)?.retryable === false) return false;
+  const response = errorResponse(error);
+  if (response === undefined) {
+    // Axios transport errors carry a code; plain programming errors do not.
+    return (error as { isAxiosError?: unknown } | null)?.isAxiosError === true ||
+      typeof (error as { code?: unknown } | null)?.code === 'string';
+  }
+  const status = response.status;
+  return status === undefined || status === 412 || status === 429 ||
+    status === 502 || status === 503 || status === 504;
+}
+
+const backoffMs = (attempt: number): number =>
+  Math.min(500 * 2 ** attempt, MAX_BACKOFF_MS);
 
 export async function runCommunicate(deps: CommunicateDeps): Promise<{
   result: ToolResult;
@@ -50,8 +133,94 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   let sawError = false;
   let errorText = '';
   let errorSent = false;
-  const reply = (text: string) => sendText(deps.send, deps.options.aiLabel, text);
+  let failures = 0;
+  let lastSendAt = 0;
   const tools = new Map<number, { name: string; args: string; displayedArgs?: string; activityId?: string }>();
+
+  const logFailure = (stage: string, error: unknown): void => {
+    failures += 1;
+    const context = deps.logContext;
+    console.error(
+      `[teams] ${stage} failed` +
+      ` bot=${context?.botAppId ?? '-'}` +
+      ` conversation=${context?.teamsConversationId ?? '-'}` +
+      ` legionConversation=${deps.conversationId ?? '-'}` +
+      ` inbound=${context?.inboundActivityId ?? '-'}` +
+      ` error=${describeError(error)}`,
+    );
+  };
+
+  /** Space our own sends so segmentation does not burst a conversation. */
+  const pace = async (): Promise<void> => {
+    const interval = deps.options.segmentPacingMs;
+    if (interval <= 0) return;
+    const wait = lastSendAt + interval - Date.now();
+    if (wait > 0) await sleep(wait);
+    lastSendAt = Date.now();
+  };
+
+  const sendWithRetry = async (activity: MessageActivityInput): Promise<unknown> => {
+    const deadline = Date.now() + deps.options.streamRetryWindowMs;
+    for (let attempt = 0; ; attempt += 1) {
+      await pace();
+      try {
+        return await deps.send(activity);
+      } catch (error) {
+        if (!isRetryable(error) || Date.now() >= deadline) throw error;
+        const delay = retryAfterMs(error) ?? backoffMs(attempt);
+        await sleep(Math.max(0, Math.min(delay, deadline - Date.now())));
+      }
+    }
+  };
+
+  const reply = async (text: string): Promise<string | undefined> => {
+    const activity = new MessageActivityInput(text);
+    if (deps.options.aiLabel) activity.addAiGenerated();
+    try {
+      const sent = await sendWithRetry(activity);
+      return (sent as { id?: string } | undefined)?.id;
+    } catch (error) {
+      logFailure('text send', error);
+      return undefined;
+    }
+  };
+
+  const closeOnce = async (): Promise<{ id?: string } | undefined> => {
+    const stream = deps.stream!;
+    const timeoutMs = deps.options.streamCloseTimeoutMs;
+    await pace();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new StreamCloseTimeout(timeoutMs)), timeoutMs);
+    });
+    const closing = Promise.resolve().then(() => stream.close());
+    // The close may settle after we gave up; keep its rejection handled.
+    closing.catch(() => undefined);
+    try {
+      return await Promise.race([closing, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  const closeWithRetry = async (): Promise<{ id?: string } | undefined> => {
+    const deadline = Date.now() + deps.options.streamRetryWindowMs;
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const sent = await closeOnce();
+        if (sent) return sent;
+        throw new StreamCloseFailure('stream close returned no activity');
+      } catch (error) {
+        if (error instanceof StreamCloseTimeout) {
+          // Discard buffered text so a late SDK finalize cannot duplicate it.
+          deps.stream!.clearText?.();
+        }
+        if (!isRetryable(error) || Date.now() >= deadline) throw error;
+        const delay = retryAfterMs(error) ?? backoffMs(attempt);
+        await sleep(Math.max(0, Math.min(delay, deadline - Date.now())));
+      }
+    }
+  };
 
   const flushSegment = async (): Promise<void> => {
     // Without a streamer, keep the full text for the final fallback send.
@@ -67,24 +236,22 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     // but it never streams or closes a message.
     if (deps.options.maxDetail === 'minimal') return;
     try {
-      const sent = await deps.stream.close();
+      const sent = await closeWithRetry();
       outboundActivityId = sent?.id ?? outboundActivityId;
-    } catch {
-      // SDK errors may include credentials or the stream payload. Do not log them.
-      console.error('Teams stream close failed');
+    } catch (error) {
+      logFailure('stream close', error);
       // The SDK keeps the failed cycle's text; discard it so the next segment
       // does not re-emit this segment's text.
       deps.stream.clearText?.();
-      await reply(text);
+      outboundActivityId = (await reply(text)) ?? outboundActivityId;
     }
   };
 
   async function sendCard(card: MessageActivityInput): Promise<{ id?: string } | undefined> {
     try {
-      return await deps.send(card) as { id?: string } | undefined;
-    } catch {
-      // SDK errors may include credentials or the card payload. Do not log them.
-      console.error(card.id ? 'Teams card update failed' : 'Teams card send failed');
+      return await sendWithRetry(card) as { id?: string } | undefined;
+    } catch (error) {
+      logFailure(card.id ? 'card update' : 'card send', error);
       return undefined;
     }
   }
@@ -203,6 +370,10 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     await reply(`Error: ${final.error ?? 'unknown error'}`);
   } else if (final?.status === 'rejected') {
     await reply(final.message ?? 'Rejected.');
+  }
+
+  if (failures > 0) {
+    console.error(`[teams] delivery failures=${failures} legionMessageId=${storedMessageId ?? '-'}`);
   }
 
   return {

@@ -25,7 +25,14 @@ function fakeStream() {
     open: '',
     closes: 0,
     clears: 0,
+    closeTimes: [] as number[],
     failCloseOnce: false,
+    /** Throw this error on the next close, then clear it. */
+    closeError: undefined as unknown,
+    /** Return undefined on the next close, then clear the flag. */
+    closeUndefinedOnce: false,
+    /** Hold the close open this long before resolving. */
+    hangCloseMs: 0,
     emit(activity: MessageActivityInput | string) {
       const text = String(activity);
       stream.emitted.push(text);
@@ -41,6 +48,17 @@ function fakeStream() {
     },
     async close() {
       stream.closes++;
+      stream.closeTimes.push(Date.now());
+      if (stream.hangCloseMs) await new Promise((resolve) => setTimeout(resolve, stream.hangCloseMs));
+      if (stream.closeError !== undefined) {
+        const error = stream.closeError;
+        stream.closeError = undefined;
+        throw error;
+      }
+      if (stream.closeUndefinedOnce) {
+        stream.closeUndefinedOnce = false;
+        return undefined;
+      }
       if (stream.failCloseOnce) {
         stream.failCloseOnce = false;
         throw new Error('Bearer secret-token');
@@ -54,7 +72,16 @@ function fakeStream() {
   return stream;
 }
 
-const options = (overrides = {}) => resolveOptions({ stateDir: '/tmp/x', ...overrides });
+/** Shape of an Axios error from the Teams SDK, for retry tests. */
+function axiosError(status: number, headers: Record<string, string> = {}) {
+  return Object.assign(new Error(`Request failed with status code ${status}`), {
+    isAxiosError: true,
+    response: { status, headers },
+  });
+}
+
+const options = (overrides = {}) =>
+  resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0, ...overrides });
 const aiLabel = { entities: [expect.objectContaining({ additionalType: ['AIGeneratedContent'] })] };
 
 describe('runCommunicate', () => {
@@ -441,7 +468,7 @@ describe('runCommunicate', () => {
       expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'First', ...aiLabel }));
       expect(stream.messages).toEqual(['Second']);
       expect(outboundActivityId).toBe('m2');
-      expect(log).toHaveBeenCalledWith('Teams stream close failed');
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('[teams] stream close failed'));
       expect(JSON.stringify(log.mock.calls)).not.toContain('secret-token');
     } finally {
       log.mockRestore();
@@ -663,5 +690,157 @@ describe('runCommunicate activity ids', () => {
     });
     expect(result.storedMessageId).toBe('msg-1');
     expect(result.outboundActivityId).toBe('m2');
+  });
+});
+
+describe('runCommunicate stream resilience', () => {
+  it('falls back to labeled text when close resolves without an activity', async () => {
+    const stream = fakeStream();
+    stream.closeUndefinedOnce = true;
+    const send = vi.fn(async () => ({ id: 'plain-1' }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { outboundActivityId } = await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Answer' },
+          { type: 'stream:done', result: { status: 'success' } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), stream, send,
+      });
+      expect(stream.closes).toBe(1);
+      expect(stream.clears).toBeGreaterThanOrEqual(1);
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
+      expect(outboundActivityId).toBe('plain-1');
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('[teams] stream close failed'));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('retries a throttled close and honors Retry-After', async () => {
+    const stream = fakeStream();
+    stream.closeError = axiosError(429, { 'retry-after': '0' });
+    const send = vi.fn(async () => undefined);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { outboundActivityId } = await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Answer' },
+          { type: 'stream:done', result: { status: 'success' } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        options: options({ streamRetryWindowMs: 1000 }), stream, send,
+      });
+      expect(stream.closes).toBe(2);
+      expect(stream.messages).toEqual(['Answer']);
+      expect(send).not.toHaveBeenCalled();
+      expect(outboundActivityId).toBe('m2');
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('falls back when a close hangs past the close timeout', async () => {
+    const stream = fakeStream();
+    stream.hangCloseMs = 200;
+    const send = vi.fn(async () => ({ id: 'plain-1' }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { outboundActivityId } = await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Answer' },
+          { type: 'stream:done', result: { status: 'success' } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        options: options({ streamCloseTimeoutMs: 20 }), stream, send,
+      });
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
+      expect(outboundActivityId).toBe('plain-1');
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('exceeded 20 ms'));
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('retries a throttled plain-text fallback instead of aborting the turn', async () => {
+    const stream = fakeStream();
+    stream.closeUndefinedOnce = true;
+    let first = true;
+    const send = vi.fn(async () => {
+      if (first) {
+        first = false;
+        throw axiosError(429, { 'retry-after': '0' });
+      }
+      return { id: 'plain-1' };
+    });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const { outboundActivityId } = await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Answer' },
+          { type: 'stream:done', result: { status: 'success' } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        options: options({ streamRetryWindowMs: 1000 }), stream, send,
+      });
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Answer', ...aiLabel }));
+      expect(outboundActivityId).toBe('plain-1');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('logs the bot, conversation, inbound activity and Legion message id without secrets', async () => {
+    const stream = fakeStream();
+    stream.closeError = Object.assign(new Error('Bearer secret-token'), {
+      isAxiosError: true,
+      response: { status: 403, headers: {} },
+    });
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Answer' },
+          { type: 'stream:done', result: { status: 'success', data: { storedMessageId: 'msg-1' } } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        conversationId: 'legion-conv-1',
+        logContext: {
+          botAppId: 'bot-1',
+          teamsConversationId: 'teams-conv-1',
+          inboundActivityId: 'activity-1',
+        },
+        options: options(), stream, send: async () => undefined,
+      });
+      const calls = log.mock.calls.map(([line]) => String(line));
+      expect(calls.some((line) =>
+        line.includes('bot=bot-1') &&
+        line.includes('conversation=teams-conv-1') &&
+        line.includes('legionConversation=legion-conv-1') &&
+        line.includes('inbound=activity-1'))).toBe(true);
+      expect(calls.some((line) => line.includes('legionMessageId=msg-1'))).toBe(true);
+      expect(calls.join('\n')).not.toContain('secret-token');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('paces consecutive segment closes', async () => {
+    const stream = fakeStream();
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'text_delta', delta: 'First' },
+        { type: 'iteration_start', iteration: 2 },
+        { type: 'text_delta', delta: 'Second' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options({ segmentPacingMs: 60 }), stream, send: async () => undefined,
+    });
+    expect(stream.closes).toBe(2);
+    expect(stream.closeTimes[1] - stream.closeTimes[0]).toBeGreaterThanOrEqual(50);
   });
 });
