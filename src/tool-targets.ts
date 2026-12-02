@@ -137,15 +137,34 @@ export async function resolveConversationTarget(
   }
 }
 
+export interface ResolveMessageArgs {
+  messageId: string;
+  conversationId?: string;
+  direction?: 'inbound' | 'outbound';
+}
+
+function directionMismatch(
+  messageId: string,
+  actual: 'inbound' | 'outbound',
+  expected: 'inbound' | 'outbound',
+): string {
+  return expected === 'outbound' && actual === 'inbound'
+    ? `message '${messageId}' was not sent by the caller's bot`
+    : `message '${messageId}' is ${actual}, expected ${expected}`;
+}
+
 export function resolveMessageTarget(
   deps: TeamsToolDeps,
   appId: string,
-  args: { messageId: string; conversationId?: string },
+  args: ResolveMessageArgs,
 ): Resolved<{ conversationId: string; activityId: string }> {
   const legionRecord = lookupMessageByLegionId(deps.state, args.messageId);
   if (legionRecord) {
     if (legionRecord.appId !== appId) {
       return fail(`message '${args.messageId}' belongs to another bot`);
+    }
+    if (args.direction !== undefined && legionRecord.direction !== args.direction) {
+      return fail(directionMismatch(args.messageId, legionRecord.direction, args.direction));
     }
     return succeed({
       conversationId: legionRecord.conversationId,
@@ -155,6 +174,9 @@ export function resolveMessageTarget(
 
   const record = lookupMessageByActivityId(deps.state, args.messageId, appId, args.conversationId);
   if (record) {
+    if (args.direction !== undefined && record.direction !== args.direction) {
+      return fail(directionMismatch(args.messageId, record.direction, args.direction));
+    }
     return succeed({ conversationId: record.conversationId, activityId: record.activityId });
   }
 

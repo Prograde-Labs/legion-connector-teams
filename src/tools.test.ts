@@ -4,7 +4,13 @@ import type { BotPool, TeamsAppLike } from './bot-pool.js';
 import type { CollectiveLike } from './directory.js';
 import { resolveOptions } from './options.js';
 import { emptyState, type StateStore, type TeamsState } from './state.js';
-import { buildTeamsTools, sendCardTool, postReactionTool, listConversationsTool } from './tools.js';
+import {
+  buildTeamsTools,
+  sendCardTool,
+  updateCardTool,
+  postReactionTool,
+  listConversationsTool,
+} from './tools.js';
 import { recordMessage } from './tool-state.js';
 
 function setup(
@@ -333,6 +339,387 @@ describe('teams__send_card', () => {
   });
 });
 
+describe('teams__update_card', () => {
+  const card = { type: 'AdaptiveCard', version: '1.4', body: [] };
+  const conversations: TeamsState['conversations'] = {
+    'app:alice': {
+      conversationId: 'conv-1',
+      conversationType: 'personal',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  };
+
+  it('updates a card by a recorded activity id without a conversation', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+    });
+
+    expect(result.status).toBe('success');
+    expect(result.data).toMatchObject({ conversationId: 'conv-1', activityId: 'act-out' });
+    expect(s.sent).toHaveLength(1);
+    expect(s.sent[0]?.conversationId).toBe('conv-1');
+    const activity = s.sent[0]?.activity as {
+      id?: string;
+      attachments?: Array<{ contentType: string; content: { type?: string } }>;
+    };
+    expect(activity.id).toBe('act-out');
+    expect(activity.attachments?.[0]?.contentType).toBe(
+      'application/vnd.microsoft.card.adaptive',
+    );
+    expect(activity.attachments?.[0]?.content?.type).toBe('AdaptiveCard');
+  });
+
+  it('updates a raw activity id with a conversation', async () => {
+    const s = setup({ conversations });
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-raw',
+      conversationId: 'conv-1',
+      card,
+    });
+    expect(result.status).toBe('success');
+    expect(s.sent[0]?.conversationId).toBe('conv-1');
+    expect((s.sent[0]?.activity as { id?: string }).id).toBe('act-raw');
+  });
+
+  it('updates a card by a recorded outbound Legion message id', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-out',
+        direction: 'outbound',
+        legionMessageId: 'msg-out',
+      },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'msg-out',
+      card,
+    });
+    expect(result.status).toBe('success');
+    expect(result.data).toMatchObject({ conversationId: 'conv-1', activityId: 'act-out' });
+    expect((s.sent[0]?.activity as { id?: string }).id).toBe('act-out');
+  });
+
+  it('applies the fallback summary and AI label', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+      fallbackText: 'Working on it',
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      summary?: string;
+      entities?: Array<{ additionalType?: string[] }>;
+    };
+    expect(activity.summary).toBe('Working on it');
+    expect(
+      activity.entities?.some((entity) => entity.additionalType?.includes('AIGeneratedContent')),
+    ).toBe(true);
+  });
+
+  it('omits the AI label when aiLabel is false', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+      aiLabel: false,
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      entities?: Array<{ additionalType?: string[] }>;
+    };
+    expect(
+      activity.entities?.some((entity) => entity.additionalType?.includes('AIGeneratedContent')),
+    ).not.toBe(true);
+  });
+
+  it('lets aiLabel true override the connector default of false', async () => {
+    const s = setup({ conversations, options: { aiLabel: false } });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+      aiLabel: true,
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      entities?: Array<{ additionalType?: string[] }>;
+    };
+    expect(
+      activity.entities?.some((entity) => entity.additionalType?.includes('AIGeneratedContent')),
+    ).toBe(true);
+  });
+
+  it('uses the supplied card as the complete card and appends buttons', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [{ type: 'TextBlock', text: 'Done' }],
+      },
+      buttons: [{ title: 'Refresh', tool: 'teams__list_conversations' }],
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      attachments?: Array<{ content: { actions?: unknown[] } }>;
+    };
+    expect(activity.attachments?.[0]?.content).toMatchObject({
+      type: 'AdaptiveCard',
+      version: '1.4',
+      body: [{ type: 'TextBlock', text: 'Done' }],
+    });
+    expect(activity.attachments?.[0]?.content?.actions).toEqual([
+      {
+        type: 'Action.Execute',
+        title: 'Refresh',
+        data: { action: 'tool', tool: 'teams__list_conversations' },
+      },
+    ]);
+  });
+
+  it('keeps an existing action and appends one button under the cap', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [],
+        actions: [{ type: 'Action.OpenUrl', title: 'Docs', url: 'https://example.com' }],
+      },
+      buttons: [{ title: 'Refresh', tool: 'teams__list_conversations' }],
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      attachments?: Array<{ content: { actions?: unknown[] } }>;
+    };
+    expect(activity.attachments?.[0]?.content?.actions).toEqual([
+      { type: 'Action.OpenUrl', title: 'Docs', url: 'https://example.com' },
+      {
+        type: 'Action.Execute',
+        title: 'Refresh',
+        data: { action: 'tool', tool: 'teams__list_conversations' },
+      },
+    ]);
+  });
+
+  it('does not write state after a successful update', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const before = JSON.stringify(s.deps.state.messages);
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+    });
+    expect(result.status).toBe('success');
+    expect(s.deps.store.save).not.toHaveBeenCalled();
+    expect(JSON.stringify(s.deps.state.messages)).toBe(before);
+  });
+
+  it('rejects an unknown message id', async () => {
+    const s = setup();
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'nope',
+      card,
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('not found');
+  });
+
+  it('rejects a blank message id', async () => {
+    const s = setup({ conversations });
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: '   ',
+      card,
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('messageId is required');
+  });
+
+  it('rejects a message recorded for another bot', async () => {
+    const s = setup();
+    recordMessage(
+      s.deps.state,
+      {
+        appId: 'other',
+        conversationId: 'conv-1',
+        activityId: 'act-other',
+        direction: 'outbound',
+        legionMessageId: 'msg-other',
+      },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'msg-other',
+      card,
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('another bot');
+  });
+
+  it('rejects a recorded inbound Legion message id', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-in',
+        direction: 'inbound',
+        legionMessageId: 'msg-in',
+      },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'msg-in',
+      card,
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('was not sent by');
+  });
+
+  it('rejects a non-object card', async () => {
+    const s = setup({ conversations });
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card: [],
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('card must be an object');
+  });
+
+  it('rejects invalid buttons and more than six buttons', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const noTitle = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+      buttons: [{ tool: 'teams__post_reaction' }],
+    });
+    expect(noTitle.status).toBe('error');
+    expect(noTitle.error).toContain('title');
+
+    const tooMany = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+      buttons: Array.from({ length: 7 }, (_, index) => ({ title: `B${index}`, tool: 't' })),
+    });
+    expect(tooMany.status).toBe('error');
+    expect(tooMany.error).toContain('at most 6');
+  });
+
+  it('rejects a card whose existing actions plus buttons exceed six', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [],
+        actions: Array.from({ length: 5 }, () => ({
+          type: 'Action.Execute',
+          title: 'x',
+          data: {},
+        })),
+      },
+      buttons: [
+        { title: 'A', tool: 't' },
+        { title: 'B', tool: 't' },
+      ],
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('at most 6 actions');
+  });
+
+  it('enforces maxCardBytes', async () => {
+    const s = setup({ conversations, options: { maxCardBytes: 10 } });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('max 10');
+  });
+
+  it('reports SDK update failures and does not send a second message', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const send = vi.fn(async () => {
+      throw new Error('update boom');
+    });
+    s.app.send = send;
+
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+    });
+
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('update boom');
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('teams__post_reaction', () => {
   it('adds a reaction by Legion message id', async () => {
     const s = setup({
@@ -547,12 +934,21 @@ describe('teams__list_conversations', () => {
 });
 
 describe('buildTeamsTools selection', () => {
-  it('returns all three tools by default', () => {
+  it('returns all four tools by default', () => {
     const s = setup();
     expect(buildTeamsTools(s.deps).map((tool) => tool.name)).toEqual([
       'teams__send_card',
+      'teams__update_card',
       'teams__post_reaction',
       'teams__list_conversations',
+    ]);
+  });
+
+  it('contributes both card tools when cards is enabled', () => {
+    const s = setup({ options: { tools: ['cards'] } });
+    expect(buildTeamsTools(s.deps).map((tool) => tool.name)).toEqual([
+      'teams__send_card',
+      'teams__update_card',
     ]);
   });
 

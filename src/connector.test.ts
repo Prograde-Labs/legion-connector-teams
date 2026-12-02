@@ -1094,7 +1094,10 @@ it('exposes only the configured Teams tools after start', async () => {
   );
   await connector.start({} as never);
   try {
-    expect(connector.tools().map((tool) => tool.name)).toEqual(['teams__send_card']);
+    expect(connector.tools().map((tool) => tool.name)).toEqual([
+      'teams__send_card',
+      'teams__update_card',
+    ]);
   } finally {
     await connector.stop();
   }
@@ -1108,6 +1111,7 @@ it('exposes all Teams tools by default after start', async () => {
   try {
     expect(connector.tools().map((tool) => tool.name)).toEqual([
       'teams__send_card',
+      'teams__update_card',
       'teams__post_reaction',
       'teams__list_conversations',
     ]);
