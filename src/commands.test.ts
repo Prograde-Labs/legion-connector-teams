@@ -234,7 +234,7 @@ describe('commands', () => {
   });
 
   it('lists the new commands and group scoping in /help', async () => {
-    const { deps: d, sent } = deps('/help');
+    const { deps: d, sent } = deps('/help', { isGroup: true });
     await expect(handleCommand(d)).resolves.toBe(true);
     expect(sent[0]).toContain('/switch — list and switch to an existing conversation');
     expect(sent[0]).toContain('/switch <conversation-id> — switch directly');
@@ -644,5 +644,84 @@ describe('commands', () => {
     }));
     await handleCommand({ ...d, ctx: { callTool } as unknown as ConnectorContext });
     expect(sent[0]).toBe('Context unavailable: not found');
+  });
+});
+
+describe('channel commands', () => {
+  const channelKey = 'app:team-general:19:channel@thread.tacv2;messageid=root';
+  const channelOverrides = {
+    participantId: 'team-general',
+    conversationKey: channelKey,
+    conversationId: '19:channel@thread.tacv2;messageid=root',
+    channelId: '19:channel@thread.tacv2',
+    channelName: 'General',
+    teamId: 'team-1',
+    teamName: 'Engineering',
+    isChannel: true,
+  };
+
+  it('clears the channel thread conversation and its target map entry on /new', async () => {
+    const { deps: d, sent } = deps('/new', channelOverrides);
+    d.state.legionConversations[channelKey] = 'legion-1';
+    d.state.legionConversationTargets['legion-1'] = channelKey;
+    await expect(handleCommand(d)).resolves.toBe(true);
+    expect(d.state.legionConversations[channelKey]).toBeUndefined();
+    expect(d.state.legionConversationTargets['legion-1']).toBeUndefined();
+    expect(sent[0]).toMatch(/new conversation/i);
+  });
+
+  it('shows channel identity details on /whoami', async () => {
+    const { deps: d, sent } = deps('/whoami', {
+      ...channelOverrides,
+      senderName: 'Alice',
+    });
+    await expect(handleCommand(d)).resolves.toBe(true);
+    expect(sent[0]).toContain('Participant: team-general');
+    expect(sent[0]).toContain('Team: Engineering');
+    expect(sent[0]).toContain('Channel: General');
+    expect(sent[0]).toContain('Thread: 19:channel@thread.tacv2;messageid=root');
+    expect(sent[0]).toContain('Sender: Alice');
+    expect(sent[0]).toContain('Bot app: app');
+  });
+
+  it('runs /pair as the typing human in a channel', async () => {
+    const { deps: d, callTool, sent } = deps('/pair', {
+      ...channelOverrides,
+      senderParticipantId: 'alice',
+    });
+    const code = rememberPendingPair(
+      d.state,
+      { appId: 'app', connector: 'teams-channel', externalId: '19:channel@thread.tacv2' },
+      600,
+    );
+    await handleCommand({ ...d, text: `/pair ${code} team-general` });
+    expect(callTool).toHaveBeenCalledWith('alice', 'pair', {
+      participantId: 'team-general',
+      connector: 'teams-channel',
+      externalId: '19:channel@thread.tacv2',
+    });
+    expect(sent[0]).toMatch(/Paired team-general with Teams channel identity/);
+    expect(d.state.pendingPairs[code]).toBeUndefined();
+  });
+
+  it('rejects /pair from an unregistered human in a channel', async () => {
+    const { deps: d, callTool, sent } = deps('/pair', channelOverrides);
+    const code = rememberPendingPair(
+      d.state,
+      { appId: 'app', connector: 'teams-channel', externalId: '19:channel@thread.tacv2' },
+      600,
+    );
+    await handleCommand({ ...d, text: `/pair ${code} team-general` });
+    expect(callTool).not.toHaveBeenCalled();
+    expect(sent[0]).toBe('Only registered users can redeem pairing codes.');
+    expect(d.state.pendingPairs[code]).toBeDefined();
+  });
+
+  it('explains channel command scope in /help', async () => {
+    const { deps: d, sent } = deps('/help', channelOverrides);
+    await handleCommand(d);
+    expect(sent[0]).toContain(
+      'In a channel, /new, /switch, /compact, and /context act on this thread; /pair runs as you.',
+    );
   });
 });

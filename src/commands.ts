@@ -26,6 +26,11 @@ export interface CommandDeps {
   conversationId?: string;
   isFallback?: boolean;
   isGroup?: boolean;
+  isChannel?: boolean;
+  channelId?: string;
+  channelName?: string;
+  teamId?: string;
+  teamName?: string;
   text: string;
   state: TeamsState;
   ctx: ConnectorContext;
@@ -75,11 +80,12 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
       return true;
     }
     case '/pair': {
-      if (deps.isFallback && !(deps.isGroup && deps.senderParticipantId)) {
+      if (deps.isFallback && !((deps.isGroup || deps.isChannel) && deps.senderParticipantId)) {
         await deps.send('Only registered users can redeem pairing codes.');
         return true;
       }
-      const callerId = deps.senderParticipantId ?? (deps.isGroup ? undefined : deps.participantId);
+      const callerId = deps.senderParticipantId ??
+        (deps.isGroup || deps.isChannel ? undefined : deps.participantId);
       if (!callerId) {
         await deps.send('Only registered users can redeem pairing codes.');
         return true;
@@ -113,7 +119,9 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
             ? 'Teams'
             : pending.connector === 'teams-group'
               ? 'Teams group'
-              : pending.connector;
+              : pending.connector === 'teams-channel'
+                ? 'Teams channel'
+                : pending.connector;
           await deps.send(`Paired ${target} with ${label} identity ${pending.externalId}.`);
         } else if (isAwaitingApproval(result)) {
           await deps.send('Pairing is awaiting approval.');
@@ -127,7 +135,16 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
     }
     case '/whoami': {
       const conversation = deps.state.legionConversations[key] ?? '(none)';
-      if (deps.isGroup) {
+      if (deps.isChannel) {
+        await deps.send(
+          `Participant: ${deps.participantId}\n` +
+          `Team: ${deps.teamName ?? deps.teamId ?? '(unknown)'}\n` +
+          `Channel: ${deps.channelName ?? deps.channelId ?? '(unknown)'}\n` +
+          `Thread: ${deps.conversationId ?? '(unknown)'}\n` +
+          `Sender: ${deps.senderName ?? deps.aadObjectId}\n` +
+          `Bot app: ${deps.appId}\nConversation: ${conversation}`,
+        );
+      } else if (deps.isGroup) {
         await deps.send(
           `Participant: ${deps.participantId}\n` +
           `Group conversation ID: ${deps.conversationId ?? '(unknown)'}\n` +
@@ -143,6 +160,11 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
       return true;
     }
     case '/help': {
+      const footer = deps.isChannel
+        ? 'In a channel, /new, /switch, /compact, and /context act on this thread; /pair runs as you.'
+        : deps.isGroup
+          ? 'In a group chat, /new, /switch, /compact, and /context act on the group; /pair runs as you.'
+          : '';
       await deps.send(
         'Commands:\n' +
         '/new — start a new conversation\n' +
@@ -152,8 +174,8 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
         '/context — show usage and context details\n' +
         '/pair <code> <participant-id> — pair a pending Teams identity\n' +
         '/whoami — show your identity\n' +
-        '/help — this message\n' +
-        'In a group chat, /new, /switch, /compact, and /context act on the group; /pair runs as you.',
+        '/help — this message' +
+        (footer ? `\n${footer}` : ''),
       );
       return true;
     }
