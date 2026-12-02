@@ -105,7 +105,7 @@ const appId = reuse ? previous.externalId : env.CLIENT_ID ?? '<app-id>';
 const manifest = {
   $schema: 'https://developer.microsoft.com/en-us/json-schemas/teams/v1.19/MicrosoftTeams.schema.json',
   manifestVersion: '1.19',
-  version: '1.1.0',
+  version: '1.2.0',
   id: appId,
   developer: {
     name: 'Prograde Labs',
@@ -120,11 +120,11 @@ const manifest = {
     full: `Legion agent ${participant.name} on Microsoft Teams.`,
   },
   accentColor: '#5865F2',
-  bots: [{ botId: appId, scopes: ['personal', 'groupChat'], supportsFiles: false, isNotificationOnly: false }],
+  bots: [{ botId: appId, scopes: ['personal', 'groupChat', 'team'], supportsFiles: false, isNotificationOnly: false }],
   permissions: ['identity', 'messageTeamMembers'],
   commandLists: [
     {
-      scopes: ['personal', 'groupChat'],
+      scopes: ['personal', 'groupChat', 'team'],
       commands: [
         { title: 'new', description: 'Start a new conversation' },
         { title: 'switch', description: 'List and switch to an existing conversation' },
