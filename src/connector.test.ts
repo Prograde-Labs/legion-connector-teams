@@ -37,6 +37,8 @@ function setup() {
       identities: [{ connector: 'teams', externalId: 'aad-1' }] },
     { id: 'team-eng', name: 'Team Eng', type: 'user', tools: {}, status: 'active',
       identities: [{ connector: 'teams-group', externalId: '19:g@thread.v2' }] },
+    { id: 'team-general', name: 'General', type: 'user', tools: {}, status: 'active',
+      identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }] },
   ];
   const collective = {
     list: () => participants,
@@ -108,7 +110,7 @@ describe('TeamsConnector', () => {
     const { app, deps, participants } = setup();
     const factory = vi.fn<TeamsAppFactory>(() => app);
     const dir = await mkdtemp(join(tmpdir(), 'teams-approval-'));
-    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket', channels: false }, deps, factory);
     const callTool = vi.fn(async () => ({
       result: {
         status: 'success',
@@ -162,7 +164,7 @@ describe('TeamsConnector', () => {
     const factory = vi.fn<TeamsAppFactory>(() => app);
     const dir = await mkdtemp(join(tmpdir(), 'teams-approval-disabled-'));
     const connector = new TeamsConnector(
-      { stateDir: dir, transport: 'socket', groupChats: false }, deps, factory,
+      { stateDir: dir, transport: 'socket', groupChats: false, channels: false }, deps, factory,
     );
     const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
     await connector.start({ callTool } as never);
@@ -407,7 +409,7 @@ describe('TeamsConnector', () => {
       const { app, deps } = setup();
       const factory = vi.fn<TeamsAppFactory>(() => app);
       const dir = await mkdtemp(join(tmpdir(), 'teams-tool-scope-'));
-      const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+      const connector = new TeamsConnector({ stateDir: dir, transport: 'socket', channels: false }, deps, factory);
       const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
       await connector.start({ callTool } as never);
       try {
@@ -867,7 +869,7 @@ describe('TeamsConnector', () => {
     const { app, deps, updates } = setup();
     const factory = vi.fn<TeamsAppFactory>(() => app);
     const dir = await mkdtemp(join(tmpdir(), 'teams-switch-scope-'));
-    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket', channels: false }, deps, factory);
     const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
     await connector.start({ callTool } as never);
     try {
@@ -1077,6 +1079,142 @@ describe('TeamsConnector', () => {
       await vi.waitFor(() => expect(callTool).toHaveBeenCalledTimes(1));
       expect(callTool).toHaveBeenCalledWith('alice', 'list_conversations', expect.anything());
       await vi.waitFor(() => expect(updates).toHaveLength(1));
+    } finally {
+      await connector.stop();
+    }
+  });
+
+  it('can deliver to a channel participant', async () => {
+    const { app, deps } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-deliver-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    await connector.start({} as never);
+    try {
+      expect(connector.canDeliver('team-general')).toBe(true);
+      expect(connector.canDeliver('alice')).toBe(true);
+    } finally {
+      await connector.stop();
+    }
+  });
+
+  it('accepts an approval action in a channel', async () => {
+    const { app, deps } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-approval-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const callTool = vi.fn(async () => ({
+      result: { status: 'success', data: { results: [{ approvalId: 'ap-1', outcome: 'approve' }] } },
+    }));
+    await connector.start({ callTool } as never);
+    try {
+      const [entry, handlers] = factory.mock.calls[0];
+      const send = vi.fn();
+      const response = await handlers.onApproval(entry, {
+        send,
+        activity: {
+          from: { aadObjectId: 'aad-1', name: 'Alice' },
+          channelData: {
+            tenant: { id: 't' },
+            channel: { id: '19:channel@thread.tacv2', name: 'General', type: 'standard' },
+            team: { id: 'team-1', name: 'Engineering' },
+            replyChain: { id: 'root' },
+          },
+          conversation: {
+            id: '19:channel@thread.tacv2;messageid=root',
+            conversationType: 'channel',
+          },
+          value: { action: { data: {
+            approvalId: 'ap-1',
+            tool: 'file_write',
+            argsText: '{"path":"test.txt"}',
+            requesterId: 'assistant',
+          } } },
+        },
+      } as never, 'approve');
+      expect(callTool).toHaveBeenCalledWith('alice', 'approval_response', expect.objectContaining({
+        decisions: [{ approvalId: 'ap-1', decision: 'approve' }],
+      }));
+      expect(response).toHaveProperty('body.type', 'application/vnd.microsoft.card.adaptive');
+    } finally {
+      await connector.stop();
+    }
+  });
+
+  it('uses the channel thread key for a tool action', async () => {
+    const { app, deps } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-tool-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
+    await connector.start({ callTool } as never);
+    try {
+      const key = 'app:team-general:19:channel@thread.tacv2;messageid=root';
+      connector['state']!.legionConversations[key] = 'legion-1';
+      const [entry, handlers] = factory.mock.calls[0];
+      await handlers.onToolAction(entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-1', name: 'Alice' },
+          channelData: {
+            tenant: { id: 't' },
+            channel: { id: '19:channel@thread.tacv2', name: 'General', type: 'standard' },
+            team: { id: 'team-1', name: 'Engineering' },
+            replyChain: { id: 'root' },
+          },
+          conversation: {
+            id: '19:channel@thread.tacv2;messageid=root',
+            conversationType: 'channel',
+          },
+          replyToId: 'card-1',
+          value: { action: { data: { tool: 'teams__post_reaction' } } },
+        },
+      } as never);
+      await vi.waitFor(() => expect(callTool).toHaveBeenCalledWith(
+        'alice',
+        'teams__post_reaction',
+        {},
+        { conversationId: 'legion-1' },
+      ));
+    } finally {
+      await connector.stop();
+    }
+  });
+
+  it('uses the channel thread key for a switch action', async () => {
+    const { app, deps } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-switch-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
+    await connector.start({ callTool } as never);
+    try {
+      const key = 'app:team-general:19:channel@thread.tacv2;messageid=root';
+      connector['state']!.legionConversations[key] = 'legion-1';
+      const [entry, handlers] = factory.mock.calls[0];
+      const response = await handlers.onConversationAction(entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-1', name: 'Alice' },
+          channelData: {
+            tenant: { id: 't' },
+            channel: { id: '19:channel@thread.tacv2', name: 'General', type: 'standard' },
+            team: { id: 'team-1', name: 'Engineering' },
+            replyChain: { id: 'root' },
+          },
+          conversation: {
+            id: '19:channel@thread.tacv2;messageid=root',
+            conversationType: 'channel',
+          },
+          value: { action: { data: { action: 'switch', offset: 0 } } },
+        },
+      } as never);
+      expect(response).toHaveProperty('body.type', 'application/vnd.microsoft.card.adaptive');
+      await vi.waitFor(() => expect(callTool).toHaveBeenCalledWith(
+        'team-general',
+        'list_conversations',
+        expect.anything(),
+      ));
     } finally {
       await connector.stop();
     }

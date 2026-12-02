@@ -21,18 +21,26 @@ import {
 import { buildDirectory, type BotEntry } from './directory.js';
 import { describeError } from './errors.js';
 import {
+  findChannelActor,
   findGroupActor,
   findTeamsActor,
   readTeamsId,
   resolveChatParticipant,
 } from './identity.js';
-import { handleInbound, isBotTenant, tenantMismatchText, type TeamsContextLike } from './inbound.js';
+import {
+  handleInbound,
+  isBotTenant,
+  tenantMismatchText,
+  threadConversationId,
+  type TeamsContextLike,
+} from './inbound.js';
 import { deliverMessage } from './outbound.js';
 import { buildResultCard } from './result-card.js';
 import { decidedApprovalCard, runningCard, type ApprovalRequest } from './render.js';
 import { resolveOptions, type ResolvedOptions, type TeamsConnectorOptions } from './options.js';
 import { SerialQueue } from './serialize.js';
 import { StateStore, type TeamsState } from './state.js';
+import { unsupportedChatText } from './supported-types.js';
 import { buildTeamsTools } from './tools.js';
 
 function messageResponse(value: string): CardInvokeResponse {
@@ -82,7 +90,10 @@ export class TeamsConnector implements Connector {
   canDeliver(participantId: string): boolean {
     const participant = this.deps.collective.get(participantId);
     if (participant?.identities?.some(
-      (identity) => identity.connector === 'teams' || identity.connector === 'teams-group',
+      (identity) =>
+        identity.connector === 'teams' ||
+        identity.connector === 'teams-group' ||
+        identity.connector === 'teams-channel',
     )) return true;
     return this.options.fallbackUserId === participantId;
   }
@@ -131,9 +142,13 @@ export class TeamsConnector implements Connector {
   }
 
   private queueKeyFor(bot: BotEntry, activity: TeamsContextLike['activity']): string {
-    return activity.conversation?.conversationType === 'groupChat'
-      ? `${bot.appId}:${activity.conversation?.id || 'unknown'}`
-      : `${bot.appId}:${readTeamsId(activity.from) || 'unknown'}`;
+    if (activity.conversation?.conversationType === 'groupChat') {
+      return `${bot.appId}:${activity.conversation?.id || 'unknown'}`;
+    }
+    if (activity.conversation?.conversationType === 'channel') {
+      return `${bot.appId}:${threadConversationId(activity) || activity.conversation?.id || 'unknown'}`;
+    }
+    return `${bot.appId}:${readTeamsId(activity.from) || 'unknown'}`;
   }
 
   private async onMessage(bot: BotEntry, context: TeamsContextLike): Promise<void> {
@@ -182,10 +197,12 @@ export class TeamsConnector implements Connector {
     if (!this.ctx) return messageResponse('This bot is not available.');
     if (!isBotTenant(bot, context.activity)) return messageResponse(tenantMismatchText);
     const conversationType = context.activity.conversation?.conversationType;
-    if (conversationType !== 'personal' && !(conversationType === 'groupChat' && this.options.groupChats)) {
-      return messageResponse(this.options.groupChats
-        ? 'Only personal chats and group chats are supported.'
-        : 'Only personal chats are supported.');
+    if (
+      conversationType !== 'personal' &&
+      !(conversationType === 'groupChat' && this.options.groupChats) &&
+      !(conversationType === 'channel' && this.options.channels)
+    ) {
+      return messageResponse(unsupportedChatText(this.options));
     }
     const aadObjectId = readTeamsId(context.activity.from);
     const participant = aadObjectId ? findTeamsActor(this.deps.collective, aadObjectId) : undefined;
@@ -263,10 +280,12 @@ export class TeamsConnector implements Connector {
     }
     if (!isBotTenant(bot, context.activity)) return messageResponse(tenantMismatchText);
     const conversationType = context.activity.conversation?.conversationType;
-    if (conversationType !== 'personal' && !(conversationType === 'groupChat' && this.options.groupChats)) {
-      return messageResponse(this.options.groupChats
-        ? 'Only personal chats and group chats are supported.'
-        : 'Only personal chats are supported.');
+    if (
+      conversationType !== 'personal' &&
+      !(conversationType === 'groupChat' && this.options.groupChats) &&
+      !(conversationType === 'channel' && this.options.channels)
+    ) {
+      return messageResponse(unsupportedChatText(this.options));
     }
     const aadObjectId = readTeamsId(context.activity.from);
     const participant = aadObjectId ? findTeamsActor(this.deps.collective, aadObjectId) : undefined;
@@ -299,6 +318,10 @@ export class TeamsConnector implements Connector {
     if (conversationType === 'groupChat') {
       const group = findGroupActor(this.deps.collective, teamsConversationId);
       conversationKey = group ? `${bot.appId}:${group.id}:${teamsConversationId}` : undefined;
+    } else if (conversationType === 'channel') {
+      const channelId = context.activity.channelData?.channel?.id?.trim();
+      const channel = channelId ? findChannelActor(this.deps.collective, channelId) : undefined;
+      conversationKey = channel ? `${bot.appId}:${channel.id}:${teamsConversationId}` : undefined;
     } else {
       conversationKey = `${bot.appId}:${participant.id}`;
     }
@@ -373,25 +396,35 @@ export class TeamsConnector implements Connector {
     }
     if (!isBotTenant(bot, context.activity)) return messageResponse(tenantMismatchText);
     const conversationType = context.activity.conversation?.conversationType;
-    if (conversationType !== 'personal' && !(conversationType === 'groupChat' && this.options.groupChats)) {
-      return messageResponse(this.options.groupChats
-        ? 'Only personal chats and group chats are supported.'
-        : 'Only personal chats are supported.');
+    if (
+      conversationType !== 'personal' &&
+      !(conversationType === 'groupChat' && this.options.groupChats) &&
+      !(conversationType === 'channel' && this.options.channels)
+    ) {
+      return messageResponse(unsupportedChatText(this.options));
     }
 
     const isGroup = conversationType === 'groupChat';
+    const isChannel = conversationType === 'channel';
     const teamsConversationId = context.activity.conversation?.id?.trim();
     const aadObjectId = readTeamsId(context.activity.from);
+    const channelId = isChannel ? context.activity.channelData?.channel?.id?.trim() : undefined;
     const participant = resolveChatParticipant({
       collective: this.deps.collective,
       appId: bot.appId,
       aadObjectId,
       conversationId: teamsConversationId,
       isGroup,
+      isChannel,
+      channelId,
       options: this.options,
     });
     if (!participant) {
-      return messageResponse(isGroup ? 'This group is not registered.' : 'Not registered.');
+      return messageResponse(
+        isChannel ? 'This channel is not registered.'
+          : isGroup ? 'This group is not registered.'
+            : 'Not registered.',
+      );
     }
 
     const data = (context.activity.value?.action?.data ?? {}) as {
