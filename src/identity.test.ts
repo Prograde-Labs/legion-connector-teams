@@ -1,5 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { findGroupActor, provisionedGroupId, provisionedUserId, resolveGroupIdentity, resolveIdentity } from './identity.js';
+import {
+  channelDisplayName,
+  findChannelActor,
+  findGroupActor,
+  provisionedChannelId,
+  provisionedGroupId,
+  provisionedUserId,
+  resolveChannelIdentity,
+  resolveGroupIdentity,
+  resolveIdentity,
+} from './identity.js';
 import { emptyState } from './state.js';
 import { resolveOptions } from './options.js';
 import type { CollectiveLike } from '@legion-collective/core';
@@ -295,5 +305,158 @@ describe('resolveChatParticipant', () => {
         fallbackUserId: 'operator',
       }),
     })).toBeUndefined();
+  });
+});
+
+describe('channel identity', () => {
+  const channelIdentity = (id: string, channelId: string) => ({
+    id,
+    name: 'General',
+    type: 'user',
+    tools: {},
+    status: 'active',
+    identities: [{ connector: 'teams-channel', externalId: channelId }],
+  });
+
+  const channelId = '19:channel@thread.tacv2';
+
+  it('resolves a registered channel by channel id', () => {
+    const outcome = resolveChannelIdentity({
+      collective: collective([channelIdentity('team-general', channelId)]),
+      state: emptyState(),
+      appId: 'app',
+      channelId,
+      channelName: 'General',
+      teamName: 'Engineering',
+      options: options(),
+    });
+    expect(outcome).toEqual({
+      kind: 'resolved',
+      channel: { participantId: 'team-general', channelId },
+    });
+  });
+
+  it('issues a channel pairing code for an unknown channel', () => {
+    const state = emptyState();
+    const outcome = resolveChannelIdentity({
+      collective: collective([]),
+      state,
+      appId: 'app',
+      channelId,
+      options: options(),
+    });
+    expect(outcome.kind).toBe('pairing');
+    expect(Object.values(state.pendingPairs)[0]).toMatchObject({
+      appId: 'app',
+      connector: 'teams-channel',
+      externalId: channelId,
+    });
+  });
+
+  it('returns auto-provision with the channel display name', () => {
+    const outcome = resolveChannelIdentity({
+      collective: collective([]),
+      state: emptyState(),
+      appId: 'app',
+      channelId,
+      channelName: 'General',
+      teamName: 'Engineering',
+      options: options({ unknownUserPolicy: 'auto-provision' }),
+    });
+    expect(outcome).toEqual({
+      kind: 'auto-provision',
+      externalId: channelId,
+      name: '#General (Engineering)',
+    });
+  });
+
+  it('rejects an unknown channel for the reject policy', () => {
+    const outcome = resolveChannelIdentity({
+      collective: collective([]),
+      state: emptyState(),
+      appId: 'app',
+      channelId,
+      options: options({ unknownUserPolicy: 'reject' }),
+    });
+    expect(outcome).toEqual({ kind: 'reject', externalId: channelId });
+  });
+
+  it('uses the fallback participant for an unknown channel', () => {
+    const outcome = resolveChannelIdentity({
+      collective: collective([
+        { id: 'operator', name: 'Operator', type: 'user', tools: {}, status: 'active' },
+      ]),
+      state: emptyState(),
+      appId: 'app',
+      channelId,
+      options: options({ unknownUserPolicy: 'fallback', fallbackUserId: 'operator' }),
+    });
+    expect(outcome).toEqual({
+      kind: 'fallback',
+      channel: { participantId: 'operator', channelId },
+    });
+  });
+
+  it('treats a retired channel participant as unknown', () => {
+    const outcome = resolveChannelIdentity({
+      collective: collective([
+        { ...channelIdentity('team-old', channelId), status: 'retired' },
+      ]),
+      state: emptyState(),
+      appId: 'app',
+      channelId,
+      options: options({ unknownUserPolicy: 'reject' }),
+    });
+    expect(outcome.kind).toBe('reject');
+  });
+
+  it('builds stable, readable channel ids and names', () => {
+    expect(provisionedChannelId('General', channelId))
+      .toBe('teams-channel-general-crajtp');
+    expect(provisionedChannelId(undefined, channelId))
+      .toBe('teams-channel-channel-crajtp');
+    expect(channelDisplayName('General', 'Engineering', channelId))
+      .toBe('#General (Engineering)');
+    expect(channelDisplayName('General', undefined, channelId)).toBe('#General');
+    expect(channelDisplayName(undefined, undefined, channelId))
+      .toBe('Teams channel crajtp');
+  });
+
+  it('finds a channel actor by channel id', () => {
+    expect(findChannelActor(collective([channelIdentity('team-general', channelId)]), channelId)?.id)
+      .toBe('team-general');
+  });
+
+  it('resolves a channel participant for switch actions', () => {
+    expect(resolveChatParticipant({
+      collective: collectiveOf([channelIdentity('team-general', channelId)]),
+      appId: 'app',
+      conversationId: '19:channel@thread.tacv2;messageid=root',
+      channelId,
+      isGroup: false,
+      isChannel: true,
+      options: options(),
+    })).toEqual({
+      participantId: 'team-general',
+      key: 'app:team-general:19:channel@thread.tacv2;messageid=root',
+    });
+  });
+
+  it('resolves a channel fallback for switch actions', () => {
+    expect(resolveChatParticipant({
+      collective: collectiveOf([
+        { id: 'operator', name: 'Operator', type: 'user', status: 'active',
+          identities: [{ connector: 'teams', externalId: 'aad-op' }] },
+      ]),
+      appId: 'app',
+      conversationId: '19:channel@thread.tacv2;messageid=root',
+      channelId,
+      isGroup: false,
+      isChannel: true,
+      options: options({ unknownUserPolicy: 'fallback', fallbackUserId: 'operator' }),
+    })).toEqual({
+      participantId: 'operator',
+      key: 'app:operator:19:channel@thread.tacv2;messageid=root',
+    });
   });
 });
