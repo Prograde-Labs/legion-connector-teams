@@ -121,8 +121,9 @@ the core contract but Teams never emits it. A failed send makes the synchronous
 On a successful send the connector records the Legion conversation as the chat's
 current thread by default (`learnOutboundThread: true`), so the Teams user's next
 reply continues that conversation. Set `learnOutboundThread: false` to keep the
-previous thread; the conversation target map is still updated. Cold outreach,
-rosters, retries, and delivery receipts are not supported yet.
+previous thread; the conversation target map is still updated. Cold outreach to
+personal and group chats, rosters, retries, and delivery receipts are not
+supported yet.
 
 Cold outreach to a channel requires the channel participant to already exist with a `teams-channel` identity. It is created by the first @mention (pairing or auto-provision) or by manual pairing. Proactive messages before the first mention are best-effort and depend on the bot being installed in the team.
 
