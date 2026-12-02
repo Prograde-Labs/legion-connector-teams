@@ -69,7 +69,7 @@ Options and defaults:
 | `learnOutboundThread` | `true` | Record an outbound-initiated Legion conversation as the chat's current thread, so the Teams reply continues it. |
 | `tools` | all three (`cards`, `reactions`, `list`) | Which Teams tools the connector contributes: an array subset of `cards`, `reactions`, `list`, or `false` to contribute none. |
 | `maxMessageRecords` | `2000` | Maximum inbound/outbound Teams message records kept for message-id resolution; oldest records are pruned. |
-| `maxCardBytes` | `28000` | Maximum serialized Adaptive Card size accepted by `teams__send_card`. |
+| `maxCardBytes` | `28000` | Maximum serialized Adaptive Card size accepted by `teams__send_card` and `teams__update_card`. |
 | `compaction` | unset | `{ agentId, instruction? }` for `/compact`; `agentId` is the summarizer agent and `instruction` overrides the default summarization instruction. |
 
 HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/api/messages` and an unauthenticated `GET /health`. Socket Mode (`"transport": "socket"`) is experimental, intended for new bots, and opens one socket per configured geo per bot; it has no HTTP listener. Teams streaming is supported in 1:1 and group chats; team channels are not supported. Teams allows one open stream per chat, so inbound turns are serialized per conversation. Each agent text block streams as its own message: narration before a tool call is committed before the tool card or status, and the final answer is a separate message. All segments reply to the original inbound activity. With `maxDetail: "minimal"`, only the final response is sent.
@@ -122,7 +122,7 @@ The connector contributes four Teams tools (controlled by the `tools` option):
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `teams__send_card` | `card` (required Adaptive Card object, schema 1.4+), exactly one of `participantId` or `conversationId`, optional `fallbackText`, optional `aiLabel`, optional `buttons` | Send an Adaptive Card. Cards larger than `maxCardBytes` are rejected. Buttons run granted tools as the clicking user. Returns the conversation and activity IDs. |
-| `teams__update_card` | `messageId` (required Legion message id or Teams activity id), optional `conversationId`, `card` (required complete Adaptive Card object, schema 1.4+), optional `fallbackText`, optional `aiLabel`, optional `buttons` | Replace the card on an existing message the caller's bot sent. The supplied card is the complete card: text, summary, and actions not present are removed. Returns the conversation and activity IDs. |
+| `teams__update_card` | `messageId` (required Legion message id or Teams activity id), optional `conversationId`, `card` (required complete Adaptive Card object, schema 1.4+), optional `fallbackText`, optional `aiLabel`, optional `buttons` | Replace the card on an existing message the caller's bot sent. The supplied card is the complete card: text, summary, and actions not present are removed. With `buttons`, the card's existing actions plus the new buttons must total at most 6. Cards larger than `maxCardBytes` are rejected. Returns the conversation and activity IDs. |
 | `teams__post_reaction` | `messageId` (required), `reaction` (required, e.g. `like`, `heart`, `1f440_eyes`, `launch`), optional `conversationId`, optional `remove` | Add or, with `remove: true`, remove an emoji reaction on a message. |
 | `teams__list_conversations` | optional `conversationType` (`personal` or `groupChat`), optional `limit` (1–200, default 50) | List the Teams conversations known to the caller's bot, most recently updated first. |
 
@@ -212,11 +212,19 @@ approval flow for button tools is a follow-up.
 }
 ```
 
+It is part of the `cards` tool group and is enabled with `tools: ["cards"]`
+alongside `teams__send_card`; a deployment that enables only `reactions` or
+`list` does not get it.
+
 Use the `activityId` returned by `teams__send_card` as `messageId`. The card you
 pass is the complete new card: body text, attachments, summary, and actions not
 resent are removed, which is how you disable a button after a click. Pass
 `fallbackText` and `aiLabel` again if you want them preserved. If `messageId` is
 a raw activity id the connector has not recorded, also pass `conversationId`.
+
+With `buttons`, the card's existing actions plus the new buttons must total at
+most 6. The serialized card is subject to `maxCardBytes`, as with
+`teams__send_card`.
 
 Teams rate-limits message updates (practically around one per second per
 conversation), so update coarsely rather than streaming. If the update fails
