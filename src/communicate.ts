@@ -132,11 +132,13 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   let outboundActivityId: string | undefined;
   let current = '';
   const segments: string[] = [];
+  let final: ToolResult | undefined;
 
   const suffix = deps.finalTextSuffix?.trim();
   let hintDelivered = false;
   const withSuffix = (text: string): string => {
-    if (!suffix) return text;
+    // Error turns never carry the channel hint.
+    if (!suffix || final?.status === 'error') return text;
     hintDelivered = true;
     return `${text}\n\n${suffix}`;
   };
@@ -148,7 +150,6 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     conversationId: deps.conversationId,
   });
 
-  let final: ToolResult | undefined;
   let sawError = false;
   let errorText = '';
   let errorSent = false;
@@ -251,7 +252,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     }
   };
 
-  const flushSegment = async (): Promise<void> => {
+  const flushSegment = async (rawText?: string): Promise<void> => {
     // Without a streamer, keep the full text for the final fallback send.
     if (!deps.stream) return;
     const text = current;
@@ -261,6 +262,9 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       return;
     }
     segments.push(text);
+    // The delivered message may include the hint, but equality checks compare
+    // against the raw text so a matching final response is not re-sent.
+    const delivered = rawText ?? text;
     // Minimal detail still segments so the final response can be selected,
     // but it never streams or closes a message.
     if (deps.options.maxDetail === 'minimal') return;
@@ -269,14 +273,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     if (!streaming) {
       const sent = await reply(text);
       if (sent.ok) {
-        lastDelivered = text;
+        lastDelivered = delivered;
         outboundActivityId = sent.id ?? outboundActivityId;
       }
       return;
     }
     try {
       const sent = await closeWithRetry();
-      lastDelivered = text;
+      lastDelivered = delivered;
       outboundActivityId = sent?.id ?? outboundActivityId;
     } catch (error) {
       streaming = false;
@@ -286,7 +290,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       clearStreamText();
       const sent = await reply(text);
       if (sent.ok) {
-        lastDelivered = text;
+        lastDelivered = delivered;
         outboundActivityId = sent.id ?? outboundActivityId;
       }
     }
@@ -360,24 +364,29 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         deps.stopTyping?.();
         const doneData = chunk.result.data as { response?: unknown } | undefined;
         const doneResponse = typeof doneData?.response === 'string' ? doneData.response : undefined;
+        // The pending segment is not delivered yet, so compare the final
+        // response against it (not against the previously flushed segment).
+        const pendingText = hasText(current) ? current : lastDelivered;
         const willSendFinalResponse =
           deps.options.maxDetail !== 'minimal' &&
           Boolean(deps.stream) &&
           hasText(doneResponse) &&
-          doneResponse !== lastDelivered;
+          doneResponse !== pendingText;
         const appendToSegment =
           Boolean(suffix) &&
           !sawError &&
+          final.status !== 'error' &&
           deps.options.maxDetail !== 'minimal' &&
           Boolean(deps.stream) &&
           !willSendFinalResponse &&
           hasText(current);
+        const rawCurrent = current;
         if (appendToSegment) {
           current += `\n\n${suffix}`;
           hintDelivered = true;
           if (streaming) deps.stream?.emit(`\n\n${suffix}`);
         }
-        await flushSegment();
+        await flushSegment(appendToSegment ? rawCurrent : undefined);
         await refreshToolCards();
         if (streaming && deps.options.maxDetail !== 'minimal' && final.status === 'pending_approval') {
           deps.stream?.update('Awaiting approval…');
@@ -422,7 +431,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     if (hasText(text)) {
       const sent = await reply(withSuffix(text));
       if (sent.ok) {
-        lastDelivered = withSuffix(text);
+        lastDelivered = text;
         outboundActivityId = sent.id ?? outboundActivityId;
       }
     }
@@ -431,14 +440,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     if (hasText(text)) {
       const sent = await reply(withSuffix(text));
       if (sent.ok) {
-        lastDelivered = withSuffix(text);
+        lastDelivered = text;
         outboundActivityId = sent.id ?? outboundActivityId;
       }
     }
   } else if (hasText(finalResponse) && finalResponse !== lastDelivered) {
     const sent = await reply(withSuffix(finalResponse));
     if (sent.ok) {
-      lastDelivered = withSuffix(finalResponse);
+      lastDelivered = finalResponse;
       outboundActivityId = sent.id ?? outboundActivityId;
     }
   }
@@ -457,6 +466,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     suffix &&
     !hintDelivered &&
     !sawError &&
+    final?.status !== 'error' &&
     final?.status !== 'pending_approval' &&
     final?.status !== 'rejected' &&
     lastDelivered
