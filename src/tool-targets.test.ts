@@ -315,4 +315,73 @@ describe('resolveMessageTarget', () => {
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('another bot');
   });
+
+  it('rejects an inbound Legion message when outbound is required', () => {
+    const { deps } = setup();
+    recordMessage(
+      deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-1',
+        direction: 'inbound',
+        legionMessageId: 'msg-1',
+      },
+      10,
+    );
+    const result = resolveMessageTarget(deps, 'app', {
+      messageId: 'msg-1',
+      direction: 'outbound',
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('was not sent by');
+  });
+
+  it('rejects an inbound recorded activity id even when a conversation is supplied', () => {
+    const { deps } = setup({
+      conversations: {
+        'app:alice': {
+          conversationId: 'conv-1',
+          conversationType: 'personal',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(
+      deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-in',
+        direction: 'inbound',
+      },
+      10,
+    );
+    const result = resolveMessageTarget(deps, 'app', {
+      messageId: 'act-in',
+      conversationId: 'conv-1',
+      direction: 'outbound',
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('was not sent by');
+  });
+
+  it('keeps resolving inbound messages when no direction is required', () => {
+    const { deps } = setup();
+    recordMessage(
+      deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-1',
+        direction: 'inbound',
+        legionMessageId: 'msg-1',
+      },
+      10,
+    );
+    expect(resolveMessageTarget(deps, 'app', { messageId: 'msg-1' })).toEqual({
+      ok: true,
+      value: { conversationId: 'conv-1', activityId: 'act-1' },
+    });
+  });
 });
