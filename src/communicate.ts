@@ -37,6 +37,8 @@ export interface CommunicateDeps {
   stopTyping?: () => void;
   /** Teams identity for failure logs. */
   logContext?: CommunicateLogContext;
+  /** Appended only to the final text of a normal turn. */
+  finalTextSuffix?: string;
 }
 
 const hasText = (text: string | undefined): text is string =>
@@ -130,6 +132,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   let outboundActivityId: string | undefined;
   let current = '';
   const segments: string[] = [];
+
+  const suffix = deps.finalTextSuffix?.trim();
+  let hintDelivered = false;
+  const withSuffix = (text: string): string => {
+    if (!suffix) return text;
+    hintDelivered = true;
+    return `${text}\n\n${suffix}`;
+  };
 
   const { gen, conversationId } = await deps.ctx.streamTool(deps.userId, 'communicate', {
     to: deps.botOwnerId,
@@ -345,15 +355,35 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         await flushSegment();
         await reply(`Timed out after ${chunk.timeoutMs} ms.`);
         break;
-      case 'stream:done':
+      case 'stream:done': {
         final = chunk.result;
         deps.stopTyping?.();
+        const doneData = chunk.result.data as { response?: unknown } | undefined;
+        const doneResponse = typeof doneData?.response === 'string' ? doneData.response : undefined;
+        const willSendFinalResponse =
+          deps.options.maxDetail !== 'minimal' &&
+          Boolean(deps.stream) &&
+          hasText(doneResponse) &&
+          doneResponse !== lastDelivered;
+        const appendToSegment =
+          Boolean(suffix) &&
+          !sawError &&
+          deps.options.maxDetail !== 'minimal' &&
+          Boolean(deps.stream) &&
+          !willSendFinalResponse &&
+          hasText(current);
+        if (appendToSegment) {
+          current += `\n\n${suffix}`;
+          hintDelivered = true;
+          if (streaming) deps.stream?.emit(`\n\n${suffix}`);
+        }
         await flushSegment();
         await refreshToolCards();
         if (streaming && deps.options.maxDetail !== 'minimal' && final.status === 'pending_approval') {
           deps.stream?.update('Awaiting approval…');
         }
         break;
+      }
       case 'stream:error':
         sawError = true;
         errorText = chunk.error || 'unknown error';
@@ -390,25 +420,25 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   if (deps.options.maxDetail === 'minimal') {
     const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1] ?? current;
     if (hasText(text)) {
-      const sent = await reply(text);
+      const sent = await reply(withSuffix(text));
       if (sent.ok) {
-        lastDelivered = text;
+        lastDelivered = withSuffix(text);
         outboundActivityId = sent.id ?? outboundActivityId;
       }
     }
   } else if (!deps.stream) {
     const text = hasText(current) ? current : finalResponse;
     if (hasText(text)) {
-      const sent = await reply(text);
+      const sent = await reply(withSuffix(text));
       if (sent.ok) {
-        lastDelivered = text;
+        lastDelivered = withSuffix(text);
         outboundActivityId = sent.id ?? outboundActivityId;
       }
     }
   } else if (hasText(finalResponse) && finalResponse !== lastDelivered) {
-    const sent = await reply(finalResponse);
+    const sent = await reply(withSuffix(finalResponse));
     if (sent.ok) {
-      lastDelivered = finalResponse;
+      lastDelivered = withSuffix(finalResponse);
       outboundActivityId = sent.id ?? outboundActivityId;
     }
   }
@@ -421,6 +451,18 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     await reply(`Error: ${final.error ?? 'unknown error'}`);
   } else if (final?.status === 'rejected') {
     await reply(final.message ?? 'Rejected.');
+  }
+
+  if (
+    suffix &&
+    !hintDelivered &&
+    !sawError &&
+    final?.status !== 'pending_approval' &&
+    final?.status !== 'rejected' &&
+    lastDelivered
+  ) {
+    const sent = await reply(suffix);
+    if (sent.ok) hintDelivered = true;
   }
 
   if (failures > 0) {

@@ -980,3 +980,118 @@ describe('runCommunicate stream resilience', () => {
     expect(send.mock.lastCall?.[0]).toMatchObject({ id: 'card-1' });
   });
 });
+
+describe('runCommunicate reply hint', () => {
+  const hint = 'Reply with @Assistant to continue this thread.';
+
+  it('appends the hint to the final text without a streamer', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      send,
+      finalTextSuffix: hint,
+    });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: `Hi\n\n${hint}`,
+    }));
+  });
+
+  it('appends the hint to a separate final response after streaming', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const emit = vi.fn();
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'partial' };
+          yield {
+            type: 'stream:done',
+            result: { status: 'success', data: { conversationId: 'thread-1', response: 'Final answer' } },
+          };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      stream: {
+        emit,
+        update() {},
+        async close() { return { id: 'act-stream' }; },
+      },
+      send,
+      finalTextSuffix: hint,
+    });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: `Final answer\n\n${hint}`,
+    }));
+  });
+
+  it('appends the hint to the final streamed segment', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const emit = vi.fn();
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      stream: {
+        emit,
+        update() {},
+        async close() { return { id: 'act-stream' }; },
+      },
+      send,
+      finalTextSuffix: hint,
+    });
+    expect(emit).toHaveBeenCalledWith(`\n\n${hint}`);
+  });
+
+  it('does not append the hint when it is disabled', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      send,
+      finalTextSuffix: undefined,
+    });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Hi' }));
+  });
+});
