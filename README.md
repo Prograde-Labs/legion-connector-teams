@@ -117,27 +117,30 @@ rosters, retries, and delivery receipts are not supported yet.
 
 ## Tools
 
-The connector contributes three Teams tools (controlled by the `tools` option):
+The connector contributes four Teams tools (controlled by the `tools` option):
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
 | `teams__send_card` | `card` (required Adaptive Card object, schema 1.4+), exactly one of `participantId` or `conversationId`, optional `fallbackText`, optional `aiLabel`, optional `buttons` | Send an Adaptive Card. Cards larger than `maxCardBytes` are rejected. Buttons run granted tools as the clicking user. Returns the conversation and activity IDs. |
+| `teams__update_card` | `messageId` (required Legion message id or Teams activity id), optional `conversationId`, `card` (required complete Adaptive Card object, schema 1.4+), optional `fallbackText`, optional `aiLabel`, optional `buttons` | Replace the card on an existing message the caller's bot sent. The supplied card is the complete card: text, summary, and actions not present are removed. Returns the conversation and activity IDs. |
 | `teams__post_reaction` | `messageId` (required), `reaction` (required, e.g. `like`, `heart`, `1f440_eyes`, `launch`), optional `conversationId`, optional `remove` | Add or, with `remove: true`, remove an emoji reaction on a message. |
 | `teams__list_conversations` | optional `conversationType` (`personal` or `groupChat`), optional `limit` (1–200, default 50) | List the Teams conversations known to the caller's bot, most recently updated first. |
 
-**Visibility is fail-closed.** The tools are registered in Legion's global registry but are hidden from an LLM unless the participant's `tools` map grants them. There are no automatic grants. To grant all three:
+**Visibility is fail-closed.** The tools are registered in Legion's global registry but are hidden from an LLM unless the participant's `tools` map grants them. There are no automatic grants. To grant all four:
 
 ```json
 {
   "tools": {
     "teams__send_card": {},
+    "teams__update_card": {},
     "teams__post_reaction": {},
     "teams__list_conversations": {}
   }
 }
 ```
 
-**Authorization guidance.** Set `teams__send_card` to `requires_approval` for agents that post to humans. `teams__post_reaction` may be `auto` or `requires_approval`, depending on the deployment. `teams__list_conversations` is read-only.
+**Authorization guidance.** Set `teams__send_card` to `requires_approval` for agents that post to humans. `teams__post_reaction` may be `auto` or `requires_approval`, depending on the deployment. `teams__list_conversations` is read-only. `teams__update_card` mutates a message the bot already posted, so treat it like
+`teams__send_card` when deciding between `auto` and `requires_approval`.
 
 **Acting bot.** Each tool acts through the caller's own live `teams-bot`, so the caller must own a `teams-bot` identity. A caller cannot use another participant's bot.
 
@@ -198,10 +201,33 @@ compact card when the result exceeds `maxCardBytes`.
 clicker's policy is `requires_approval`, the card says the tool requires approval. The
 approval flow for button tools is a follow-up.
 
+### Updating cards
+
+`teams__update_card` replaces an existing card message in place:
+
+```json
+{
+  "messageId": "act-123",
+  "card": { "type": "AdaptiveCard", "version": "1.4", "body": [] }
+}
+```
+
+Use the `activityId` returned by `teams__send_card` as `messageId`. The card you
+pass is the complete new card: body text, attachments, summary, and actions not
+resent are removed, which is how you disable a button after a click. Pass
+`fallbackText` and `aiLabel` again if you want them preserved. If `messageId` is
+a raw activity id the connector has not recorded, also pass `conversationId`.
+
+Teams rate-limits message updates (practically around one per second per
+conversation), so update coarsely rather than streaming. If the update fails
+(deleted message, wrong id), the tool returns an error and does not send a new
+card.
+
 **Targeting.**
 
 - `teams__send_card` takes either a `participantId` (a user or group participant, resolved the same way as outbound `communicate`) or a raw `conversationId` that belongs to the caller's bot.
 - `teams__post_reaction` accepts a Legion message ID or a Teams activity ID as `messageId`. A raw activity ID that the connector has not recorded also needs `conversationId`.
+- `teams__update_card` accepts a Legion message ID or a Teams activity ID as `messageId`, plus an optional `conversationId` for a raw activity ID the connector has not recorded. Only messages the caller's bot sent can be updated; recorded inbound messages are rejected.
 - Reactions by Legion message ID only work on messages the connector recorded: the last streamed text segment of a turn and `deliverMessage` sends. Earlier narration segments, approval cards, and `reply()` fallbacks are not recorded.
 
 **State migration.** The state schema is now v3, which adds message records. State migrates forward automatically on load (v1/v2 to v3). An older connector binary that reads v3 state backs it up and starts empty, so a downgrade resets state.
