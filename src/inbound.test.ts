@@ -6,6 +6,7 @@ import { resolveOptions } from './options.js';
 import type { BotEntry, CollectiveLike } from './directory.js';
 import type { ConnectorContext, StreamChunk } from '@legion-collective/core';
 import { rememberPendingPair } from './pairing.js';
+import { deliverMessage } from './outbound.js';
 import { TypingActivityInput } from '@microsoft/teams.api';
 
 function setup(participants: Array<Record<string, unknown>> = []) {
@@ -785,6 +786,28 @@ describe('handleInbound channels', () => {
     expect(s.streamTool).not.toHaveBeenCalled();
   });
 
+  it('rejects a bare channel conversation id without a reply chain root', async () => {
+    const s = setup([alice, channel]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), {
+      activity: channelActivity('hello', {
+        conversation: { id: channelId, conversationType: 'channel' },
+        channelData: {
+          tenant: { id: 't' },
+          channel: { id: channelId, name: 'General', type: 'standard' },
+          team: { id: 'team-1', name: 'Engineering' },
+        },
+      }),
+      send,
+    });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'Unable to read the channel conversation.',
+    }));
+    expect(s.state.conversations[`app:team-general:${channelId}`]).toBeUndefined();
+    expect(s.save).not.toHaveBeenCalled();
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
   it('rejects channels when channels is disabled', async () => {
     const s = setup([alice, channel]);
     const send = captureReply();
@@ -928,6 +951,82 @@ describe('handleInbound channels', () => {
       externalId: '19:other@thread.tacv2',
     });
     expect(s.state.pendingPairs[code]).toBeUndefined();
+  });
+
+  it('continues the originating conversation for the first reply to each proactive post', async () => {
+    const assistant = {
+      id: 'assistant', name: 'Assistant', type: 'agent', tools: {}, status: 'active',
+      identities: [{ connector: 'teams-bot', externalId: 'app' }],
+    };
+    const s = setup([alice, channel, assistant]);
+    const activityIds = ['root-a', 'root-b'];
+    let sent = 0;
+    const outboundSend = vi.fn(async () => ({ id: activityIds[sent++] }));
+    const apps = {
+      ownerOf: (appId: string) => (appId === 'app' ? 'assistant' : undefined),
+      getByAppId: () => ({
+        send: outboundSend,
+        api: { conversations: { create: vi.fn() } },
+      }),
+    };
+    const outboundDeps = {
+      collective: s.collective,
+      state: s.state,
+      stateStore: { save: s.save } as never,
+      apps: apps as never,
+      options: resolveOptions({ stateDir: '/tmp/x' }),
+    };
+    await deliverMessage(outboundDeps as never, {
+      senderId: 'assistant', recipientId: 'team-general', conversationId: 'legion-a', content: 'first',
+    });
+    await deliverMessage(outboundDeps as never, {
+      senderId: 'assistant', recipientId: 'team-general', conversationId: 'legion-b', content: 'second',
+    });
+    expect(s.state.messages['app:root-a']).toMatchObject({ legionConversationId: 'legion-a' });
+    expect(s.state.messages['app:root-b']).toMatchObject({ legionConversationId: 'legion-b' });
+    // The bare top-level mapping now points at the most recent post.
+    expect(s.state.legionConversations[`app:team-general:${channelId}`]).toBe('legion-b');
+
+    const replyTo = (root: string, text: string) => channelActivity(text, {
+      id: `reply-${root}`,
+      conversation: { id: channelId, conversationType: 'channel' },
+      channelData: {
+        tenant: { id: 't' },
+        channel: { id: channelId, name: 'General', type: 'standard' },
+        team: { id: 'team-1', name: 'Engineering' },
+        replyChain: { id: root },
+      },
+    });
+
+    s.streamTool.mockResolvedValueOnce({
+      conversationId: 'conv-1',
+      gen: (async function* (): AsyncGenerator<StreamChunk> {
+        yield { type: 'text_delta', delta: 'B' };
+        yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-b' } } };
+      })(),
+    });
+    await handleInbound(inboundDeps(s), {
+      activity: replyTo('root-b', 'reply to second'),
+      send: captureReply(),
+    });
+    expect(s.streamTool).toHaveBeenLastCalledWith('team-general', 'communicate', expect.objectContaining({
+      conversationId: 'legion-b',
+    }));
+
+    s.streamTool.mockResolvedValueOnce({
+      conversationId: 'conv-1',
+      gen: (async function* (): AsyncGenerator<StreamChunk> {
+        yield { type: 'text_delta', delta: 'A' };
+        yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-a' } } };
+      })(),
+    });
+    await handleInbound(inboundDeps(s), {
+      activity: replyTo('root-a', 'reply to first'),
+      send: captureReply(),
+    });
+    expect(s.streamTool).toHaveBeenLastCalledWith('team-general', 'communicate', expect.objectContaining({
+      conversationId: 'legion-a',
+    }));
   });
 
   it('appends the default reply hint to the final channel text', async () => {

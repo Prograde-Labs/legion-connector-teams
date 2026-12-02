@@ -1165,7 +1165,7 @@ describe('runCommunicate reply hint edge cases', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('sends the hint once when the streamed text was already delivered', async () => {
+  it('updates the delivered text in place when the streamed text was already delivered', async () => {
     const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
     const stream = fakeStream();
     await runCommunicate({
@@ -1178,8 +1178,13 @@ describe('runCommunicate reply hint edge cases', () => {
       options: options(), stream, send,
       finalTextSuffix: hint,
     });
+    // The segment was flushed at the iteration boundary, so the hint must
+    // update that activity rather than arrive as a second message.
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: hint }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'm1',
+      text: `Answer\n\n${hint}`,
+    }));
     expect(stream.messages).toEqual(['Answer']);
   });
 });

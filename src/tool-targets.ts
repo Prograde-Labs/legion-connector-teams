@@ -57,6 +57,19 @@ function conversationForApp(
   return undefined;
 }
 
+function isDisabledChannel(
+  deps: TeamsToolDeps,
+  appId: string,
+  conversationId: string,
+): boolean {
+  if (deps.options.channels) return false;
+  const key = conversationForApp(deps.state, appId, conversationId);
+  return key !== undefined && deps.state.conversations[key]?.conversationType === 'channel';
+}
+
+const channelDisabledError = (conversationId: string): string =>
+  `conversation '${conversationId}' is a channel and channels are disabled`;
+
 export async function resolveConversationTarget(
   deps: TeamsToolDeps,
   appId: string,
@@ -67,6 +80,9 @@ export async function resolveConversationTarget(
     const key = conversationForApp(deps.state, appId, args.conversationId);
     if (!key) {
       return fail(`conversation '${args.conversationId}' does not belong to the caller's bot`);
+    }
+    if (isDisabledChannel(deps, appId, args.conversationId)) {
+      return fail(channelDisabledError(args.conversationId));
     }
     return succeed({ conversationId: args.conversationId, key });
   }
@@ -80,7 +96,9 @@ export async function resolveConversationTarget(
     return fail(`participant '${participantId}' not found`);
   }
 
-  const channel = participant.identities?.find((item) => item.connector === 'teams-channel');
+  const channel = deps.options.channels
+    ? participant.identities?.find((item) => item.connector === 'teams-channel')
+    : undefined;
   if (channel) {
     const key = `${appId}:${participantId}:${channel.externalId}`;
     const record = (deps.state.conversations[key] ??= {
@@ -126,7 +144,11 @@ export async function resolveConversationTarget(
     }
     const variant = variantKey === undefined ? undefined : deps.state.conversations[variantKey];
     if (variantKey === undefined || !variant) {
-      return fail(`participant '${participantId}' has no Teams identity`);
+      const disabledChannel = !deps.options.channels &&
+        participant.identities?.some((item) => item.connector === 'teams-channel');
+      return fail(disabledChannel
+        ? `participant '${participantId}' is a channel and channels are disabled`
+        : `participant '${participantId}' has no Teams identity`);
     }
     return succeed({ conversationId: variant.conversationId, key: variantKey });
   }
@@ -179,6 +201,9 @@ export function resolveMessageTarget(
     if (args.direction !== undefined && legionRecord.direction !== args.direction) {
       return fail(directionMismatch(args.messageId, legionRecord.direction, args.direction));
     }
+    if (isDisabledChannel(deps, appId, legionRecord.conversationId)) {
+      return fail(channelDisabledError(legionRecord.conversationId));
+    }
     return succeed({
       conversationId: legionRecord.conversationId,
       activityId: legionRecord.activityId,
@@ -190,6 +215,9 @@ export function resolveMessageTarget(
     if (args.direction !== undefined && record.direction !== args.direction) {
       return fail(directionMismatch(args.messageId, record.direction, args.direction));
     }
+    if (isDisabledChannel(deps, appId, record.conversationId)) {
+      return fail(channelDisabledError(record.conversationId));
+    }
     return succeed({ conversationId: record.conversationId, activityId: record.activityId });
   }
 
@@ -197,6 +225,9 @@ export function resolveMessageTarget(
     const key = conversationForApp(deps.state, appId, args.conversationId);
     if (!key) {
       return fail(`conversation '${args.conversationId}' does not belong to the caller's bot`);
+    }
+    if (isDisabledChannel(deps, appId, args.conversationId)) {
+      return fail(channelDisabledError(args.conversationId));
     }
     return succeed({ conversationId: args.conversationId, activityId: args.messageId });
   }

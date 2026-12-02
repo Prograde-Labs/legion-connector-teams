@@ -471,8 +471,21 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     final?.status !== 'rejected' &&
     lastDelivered
   ) {
-    const sent = await reply(suffix);
-    if (sent.ok) hintDelivered = true;
+    // The final response echoed text that was already delivered (for example,
+    // a segment flushed at an iteration boundary). Update that activity in
+    // place so the hint is part of the one answer instead of a separate
+    // message containing only the hint.
+    if (outboundActivityId) {
+      const activity = new MessageActivityInput(`${lastDelivered}\n\n${suffix}`);
+      activity.id = outboundActivityId;
+      if (deps.options.aiLabel) activity.addAiGenerated();
+      try {
+        await sendWithRetry(activity);
+        hintDelivered = true;
+      } catch (error) {
+        logFailure('text update', error);
+      }
+    }
   }
 
   if (failures > 0) {

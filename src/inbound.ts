@@ -25,7 +25,7 @@ import { resolveReplyHint } from './reply-hint.js';
 import { sendText } from './render.js';
 import { unsupportedChatText } from './supported-types.js';
 import type { StateStore, TeamsState } from './state.js';
-import { recordMessage } from './tool-state.js';
+import { lookupMessageByActivityId, recordMessage } from './tool-state.js';
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
 
 export interface TeamsActivity {
@@ -75,7 +75,21 @@ export function threadConversationId(activity: TeamsActivity): string | undefine
   if (!conversationId) return undefined;
   if (/;messageid=/i.test(conversationId)) return conversationId;
   const root = activity.channelData?.replyChain?.id?.trim();
-  return root ? `${conversationId};messageid=${root}` : conversationId;
+  // A bare channel id is not a thread. Treat it as missing rather than
+  // reusing the key reserved for proactive top-level channel delivery.
+  return root ? `${conversationId};messageid=${root}` : undefined;
+}
+
+/** Private and shared channels are not supported; a missing type is standard. */
+export function hasUnsupportedChannelType(activity: TeamsActivity): boolean {
+  const type = activity.channelData?.channel?.type;
+  return type === 'private' || type === 'shared';
+}
+
+function threadRootMessageId(activity: TeamsActivity, threadId: string): string | undefined {
+  const root = activity.channelData?.replyChain?.id?.trim();
+  if (root) return root;
+  return /;messageid=([^;]+)/i.exec(threadId)?.[1];
 }
 
 export interface InboundDeps {
@@ -482,8 +496,7 @@ export async function handleInbound(
   if (isChannel) {
     if (!hasBotMention(activity)) return;
 
-    const channelType = activity.channelData?.channel?.type;
-    if (channelType === 'private' || channelType === 'shared') {
+    if (hasUnsupportedChannelType(activity)) {
       await reply('Only standard channels are supported.');
       return;
     }
@@ -537,6 +550,20 @@ export async function handleInbound(
         const participant = outcome.channel;
         const key = `${deps.bot.appId}:${participant.participantId}:${threadId}`;
         upsertChannelConversation(deps.state, key, channelId, threadId, activity);
+        // A proactive top-level post records its activity id with the Legion
+        // conversation it came from. The first reply in the new thread can
+        // continue that conversation even though the thread key is new.
+        if (deps.options.learnOutboundThread && deps.state.legionConversations[key] === undefined) {
+          const rootId = threadRootMessageId(activity, threadId);
+          const root = rootId
+            ? lookupMessageByActivityId(deps.state, rootId, deps.bot.appId)
+            : undefined;
+          const originating = root?.legionConversationId;
+          if (originating) {
+            deps.state.legionConversations[key] = originating;
+            deps.state.legionConversationTargets[originating] = key;
+          }
+        }
         await deps.stateStore.save(deps.state);
         deps.ctx.registry.setActive(participant.participantId, 'teams');
 

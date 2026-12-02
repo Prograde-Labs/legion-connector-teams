@@ -704,6 +704,26 @@ describe('channel commands', () => {
     expect(d.state.pendingPairs[code]).toBeUndefined();
   });
 
+  it('keeps the sender authority when a pairing participant is configured', async () => {
+    const { deps: d, callTool, sent } = deps('/pair', {
+      ...channelOverrides,
+      senderParticipantId: 'alice',
+      options: resolveOptions({ stateDir: '/tmp/x', pairingParticipantId: 'pairing-agent' }),
+    });
+    const code = rememberPendingPair(
+      d.state,
+      { appId: 'app', connector: 'teams-channel', externalId: '19:channel@thread.tacv2' },
+      600,
+    );
+    await handleCommand({ ...d, text: `/pair ${code} team-general` });
+    expect(callTool).toHaveBeenCalledWith('alice', 'pair', {
+      participantId: 'team-general',
+      connector: 'teams-channel',
+      externalId: '19:channel@thread.tacv2',
+    });
+    expect(sent[0]).toMatch(/Paired team-general/);
+  });
+
   it('rejects /pair from an unregistered human in a channel', async () => {
     const { deps: d, callTool, sent } = deps('/pair', channelOverrides);
     const code = rememberPendingPair(

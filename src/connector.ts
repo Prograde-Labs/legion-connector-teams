@@ -28,6 +28,7 @@ import {
 } from './identity.js';
 import {
   handleInbound,
+  hasUnsupportedChannelType,
   isBotTenant,
   tenantMismatchText,
   threadConversationId,
@@ -92,7 +93,7 @@ export class TeamsConnector implements Connector {
       (identity) =>
         identity.connector === 'teams' ||
         identity.connector === 'teams-group' ||
-        identity.connector === 'teams-channel',
+        (identity.connector === 'teams-channel' && this.options.channels),
     )) return true;
     return this.options.fallbackUserId === participantId;
   }
@@ -203,6 +204,9 @@ export class TeamsConnector implements Connector {
     ) {
       return messageResponse(unsupportedChatText(this.options));
     }
+    if (conversationType === 'channel' && hasUnsupportedChannelType(context.activity)) {
+      return messageResponse('Only standard channels are supported.');
+    }
     const aadObjectId = readTeamsId(context.activity.from);
     const participant = aadObjectId ? findTeamsActor(this.deps.collective, aadObjectId) : undefined;
     if (!participant) return messageResponse('Not registered.');
@@ -286,6 +290,9 @@ export class TeamsConnector implements Connector {
     ) {
       return messageResponse(unsupportedChatText(this.options));
     }
+    if (conversationType === 'channel' && hasUnsupportedChannelType(context.activity)) {
+      return messageResponse('Only standard channels are supported.');
+    }
     const aadObjectId = readTeamsId(context.activity.from);
     const participant = aadObjectId ? findTeamsActor(this.deps.collective, aadObjectId) : undefined;
     if (!participant) return messageResponse('Not registered.');
@@ -311,6 +318,9 @@ export class TeamsConnector implements Connector {
     const channelThreadId = conversationType === 'channel'
       ? threadConversationId(context.activity)
       : undefined;
+    if (conversationType === 'channel' && !channelThreadId) {
+      return messageResponse('Unable to read the channel conversation.');
+    }
     const targetConversationId = channelThreadId ?? teamsConversationId;
     const cardActivityId = context.activity.replyToId;
     const app = this.pool.getByAppId(bot.appId);
@@ -419,11 +429,23 @@ export class TeamsConnector implements Connector {
 
     const isGroup = conversationType === 'groupChat';
     const isChannel = conversationType === 'channel';
+    if (isChannel && hasUnsupportedChannelType(context.activity)) {
+      return messageResponse('Only standard channels are supported.');
+    }
+    const aadObjectId = readTeamsId(context.activity.from);
+    // A switch clicker must be a registered human even though listing and
+    // binding happen as the channel participant.
+    if (isChannel) {
+      const clicker = aadObjectId ? findTeamsActor(this.deps.collective, aadObjectId) : undefined;
+      if (!clicker) return messageResponse('Not registered.');
+    }
     const teamsConversationId = context.activity.conversation?.id?.trim();
     // Channel actions share the thread key inbound writes for the same message.
     const channelThreadId = isChannel ? threadConversationId(context.activity) : undefined;
+    if (isChannel && !channelThreadId) {
+      return messageResponse('Unable to read the channel conversation.');
+    }
     const targetConversationId = isChannel ? channelThreadId : teamsConversationId;
-    const aadObjectId = readTeamsId(context.activity.from);
     const channelId = isChannel ? context.activity.channelData?.channel?.id?.trim() : undefined;
     const participant = resolveChatParticipant({
       collective: this.deps.collective,

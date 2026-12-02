@@ -292,6 +292,65 @@ describe('resolveConversationTarget', () => {
       value: { conversationId: threadId, key: `app:team-general:${threadId}` },
     });
   });
+
+  it('rejects a channel participant when channels are disabled', async () => {
+    const channel = {
+      id: 'team-general',
+      identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }],
+    };
+    const { deps, app } = setup({
+      participants: [
+        { id: 'assistant', identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        channel,
+      ],
+    });
+    deps.options = resolveOptions({ stateDir: '/tmp/x', tenantId: 'tenant-1', channels: false });
+    const result = await resolveConversationTarget(deps, 'app', app, { participantId: 'team-general' });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('channels are disabled');
+    expect(deps.state.conversations['app:team-general:19:channel@thread.tacv2']).toBeUndefined();
+  });
+
+  it('uses a group route for a mixed participant when channels are disabled', async () => {
+    const { deps, app } = setup({
+      participants: [
+        { id: 'assistant', identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        {
+          id: 'team-mixed',
+          identities: [
+            { connector: 'teams-channel', externalId: '19:channel@thread.tacv2' },
+            { connector: 'teams-group', externalId: '19:g@thread.v2' },
+          ],
+        },
+      ],
+    });
+    deps.options = resolveOptions({ stateDir: '/tmp/x', tenantId: 'tenant-1', channels: false });
+    expect(
+      await resolveConversationTarget(deps, 'app', app, { participantId: 'team-mixed' }),
+    ).toEqual({
+      ok: true,
+      value: { conversationId: '19:g@thread.v2', key: 'app:team-mixed:19:g@thread.v2' },
+    });
+  });
+
+  it('rejects a recorded channel conversation when channels are disabled', async () => {
+    const threadId = '19:channel@thread.tacv2;messageid=root';
+    const { deps, app } = setup({
+      conversations: {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: '19:channel@thread.tacv2',
+          channelId: '19:channel@thread.tacv2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      },
+    });
+    deps.options = resolveOptions({ stateDir: '/tmp/x', tenantId: 'tenant-1', channels: false });
+    const result = await resolveConversationTarget(deps, 'app', app, { conversationId: threadId });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('channels are disabled');
+  });
 });
 
 describe('resolveMessageTarget', () => {
@@ -471,5 +530,34 @@ describe('resolveMessageTarget', () => {
       ok: true,
       value: { conversationId: 'conv-1', activityId: 'act-1' },
     });
+  });
+
+  it('rejects a recorded channel message when channels are disabled', () => {
+    const threadId = '19:channel@thread.tacv2;messageid=root';
+    const { deps } = setup({
+      conversations: {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: '19:channel@thread.tacv2',
+          channelId: '19:channel@thread.tacv2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      },
+    });
+    deps.options = resolveOptions({ stateDir: '/tmp/x', tenantId: 'tenant-1', channels: false });
+    recordMessage(
+      deps.state,
+      {
+        appId: 'app',
+        conversationId: threadId,
+        activityId: 'act-channel',
+        direction: 'outbound',
+      },
+      10,
+    );
+    const result = resolveMessageTarget(deps, 'app', { messageId: 'act-channel' });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('channels are disabled');
   });
 });

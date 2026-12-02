@@ -75,7 +75,12 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
     case '/new': {
       const previous = deps.state.legionConversations[key];
       delete deps.state.legionConversations[key];
-      if (previous) delete deps.state.legionConversationTargets[previous];
+      // Another thread may have switched to this conversation since; only drop
+      // the reverse target when it still points back at this thread, matching
+      // bindConversation in conversations.ts.
+      if (previous && deps.state.legionConversationTargets[previous] === key) {
+        delete deps.state.legionConversationTargets[previous];
+      }
       await deps.send('Started a new conversation.');
       return true;
     }
@@ -107,7 +112,12 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
           await deps.send('Pairing code is invalid or expired.');
           return true;
         }
-        const caller = deps.options.pairingParticipantId ?? callerId;
+        // Manual channel redemption always runs as the registered human who
+        // typed the command. The configured pairing participant is an
+        // auto-provisioning override and stays in effect for personal/group.
+        const caller = deps.isChannel
+          ? callerId
+          : deps.options.pairingParticipantId ?? callerId;
         const { result } = await deps.ctx.callTool(caller, 'pair', {
           participantId: target,
           connector: pending.connector,
