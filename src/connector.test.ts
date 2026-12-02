@@ -8,6 +8,12 @@ import type { CollectiveLike, ConnectorRuntimeDeps } from '@legion-collective/co
 import type { TeamsAppLike, TeamsAppFactory } from './bot-pool.js';
 import { StateStore } from './state.js';
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((settle) => { resolve = settle; });
+  return { promise, resolve };
+}
+
 function setup() {
   const sent: Array<{ conversationId: string; activity: unknown }> = [];
   const updates: Array<{ conversationId: string; activityId: string; activity: unknown }> = [];
@@ -152,7 +158,7 @@ describe('TeamsConnector', () => {
       expect(callTool).toHaveBeenCalledWith('alice', 'approval_response', {
         decisions: [{ approvalId: 'ap-1', decision: 'approve' }],
       });
-      expect(send).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
       expect(JSON.stringify(send.mock.calls[0][0])).toContain('resumed text');
     } finally { await connector.stop(); }
   });
@@ -222,7 +228,87 @@ describe('TeamsConnector', () => {
       expect(body).toContain('Rejected');
       expect(body).toContain('too risky');
       expect((rejected.body as { value?: { actions?: unknown[] } }).value?.actions ?? []).toHaveLength(0);
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
       expect(JSON.stringify(send.mock.calls[0][0])).toContain('Understood.');
+    } finally { await connector.stop(); }
+  });
+
+  it('acks an approval decision before approval_response resolves', async () => {
+    const { app, deps } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-approval-ack-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const pending = deferred<{ result: { status: string; data?: unknown } }>();
+    const callTool = vi.fn(() => pending.promise);
+    await connector.start({ callTool } as never);
+    try {
+      const [entry, handlers] = factory.mock.calls[0];
+      const send = vi.fn();
+      const response = await handlers.onApproval(entry, { send, activity: {
+        from: { aadObjectId: 'aad-1', name: 'Alice' },
+        channelData: { tenant: { id: 't' } },
+        conversation: { conversationType: 'personal', id: 'conv-1' },
+        replyToId: 'card-1',
+        value: { action: { data: {
+          approvalId: 'ap-1',
+          tool: 'file_write',
+          argsText: '{"path":"test.txt"}',
+          requesterId: 'assistant',
+        } } },
+      } } as never, 'approve');
+
+      // The call is still pending: the invoke response must not wait for it.
+      expect(callTool).toHaveBeenCalledOnce();
+      expect(response).toMatchObject({ status: 200, body: {
+        statusCode: 200, type: 'application/vnd.microsoft.card.adaptive',
+      } });
+      expect(JSON.stringify(response.body)).toContain('Approved');
+      expect(JSON.stringify(response.body)).toContain('Decided by');
+
+      pending.resolve({
+        result: {
+          status: 'success',
+          data: {
+            results: [{ approvalId: 'ap-1', outcome: 'approve' }],
+            resumed: [{ conversationId: 'c1', response: 'resumed text' }],
+          },
+        },
+      });
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(JSON.stringify(send.mock.calls[0][0])).toContain('resumed text');
+    } finally { await connector.stop(); }
+  });
+
+  it('corrects the acked approval card in place when the decision fails', async () => {
+    const { app, deps, updates } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-approval-error-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const callTool = vi.fn(async () => ({
+      result: { status: 'error', error: 'unauthorized' },
+    }));
+    await connector.start({ callTool } as never);
+    try {
+      const [entry, handlers] = factory.mock.calls[0];
+      const response = await handlers.onApproval(entry, { send: vi.fn(), activity: {
+        from: { aadObjectId: 'aad-1', name: 'Alice' },
+        channelData: { tenant: { id: 't' } },
+        conversation: { conversationType: 'personal', id: 'conv-1' },
+        replyToId: 'card-1',
+        value: { action: { data: {
+          approvalId: 'ap-1',
+          tool: 'file_write',
+          argsText: '{"path":"test.txt"}',
+          requesterId: 'assistant',
+        } } },
+      } } as never, 'approve');
+
+      // The optimistic card is returned immediately, then corrected in place.
+      expect(JSON.stringify(response.body)).toContain('Approved');
+      await vi.waitFor(() => expect(updates).toHaveLength(1));
+      expect(updates[0]).toMatchObject({ conversationId: 'conv-1', activityId: 'card-1' });
+      expect(JSON.stringify(updates[0].activity)).toContain('Approval failed');
+      expect(JSON.stringify(updates[0].activity)).toContain('unauthorized');
     } finally { await connector.stop(); }
   });
 
@@ -321,6 +407,39 @@ describe('TeamsConnector', () => {
         await vi.waitFor(() => expect(updates).toHaveLength(1));
         expect(updates[0]).toMatchObject({ conversationId: 'conv-1', activityId: 'card-1' });
         expect(JSON.stringify(updates[0].activity)).toContain('like');
+      } finally {
+        await connector.stop();
+      }
+    });
+
+    it('acks a tool button before the tool resolves', async () => {
+      const { app, deps, updates } = setup();
+      const factory = vi.fn<TeamsAppFactory>(() => app);
+      const dir = await mkdtemp(join(tmpdir(), 'teams-tool-ack-'));
+      const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+      const pending = deferred<{ result: { status: string }; conversationId: string }>();
+      const callTool = vi.fn(() => pending.promise);
+      await connector.start({ callTool } as never);
+      try {
+        const [entry, handlers] = factory.mock.calls[0];
+        const response = await handlers.onToolAction(entry, {
+          send: vi.fn(),
+          activity: {
+            from: { aadObjectId: 'aad-1', name: 'Alice' },
+            channelData: { tenant: { id: 't' } },
+            conversation: { conversationType: 'personal', id: 'conv-1' },
+            replyToId: 'card-1',
+            value: { action: { data: { action: 'tool', tool: 'teams__post_reaction' } } },
+          },
+        } as never);
+
+        // The tool is still pending: the invoke response must not wait for it.
+        expect(callTool).toHaveBeenCalledOnce();
+        expect(JSON.stringify(response.body)).toContain('Running teams__post_reaction');
+
+        pending.resolve({ result: { status: 'success' }, conversationId: 'c1' });
+        await vi.waitFor(() => expect(updates).toHaveLength(1));
+        expect(updates[0]).toMatchObject({ conversationId: 'conv-1', activityId: 'card-1' });
       } finally {
         await connector.stop();
       }

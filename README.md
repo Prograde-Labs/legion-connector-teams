@@ -205,6 +205,13 @@ compact card when the result exceeds `maxCardBytes`.
 clicker's policy is `requires_approval`, the card says the tool requires approval. The
 approval flow for button tools is a follow-up.
 
+**Approval cards.** Clicking Approve or Reject replaces the card with the decided view
+immediately; the connector calls `approval_response` in the background. That call resumes
+the agent turn, so the resumed reply and any successor approval cards arrive as follow-up
+messages. If the decision fails (for example, the clicker lacks authority), the card is
+corrected in place with the error. This mirrors the acknowledge-then-update behavior of
+tool buttons.
+
 **Targeting.**
 
 - `teams__send_card` takes either a `participantId` (a user or group participant, resolved the same way as outbound `communicate`) or a raw `conversationId` that belongs to the caller's bot.
