@@ -21,7 +21,6 @@ import {
 import { buildDirectory, type BotEntry } from './directory.js';
 import { describeError } from './errors.js';
 import {
-  findChannelActor,
   findGroupActor,
   findTeamsActor,
   readTeamsId,
@@ -308,6 +307,11 @@ export class TeamsConnector implements Connector {
 
     const teamsConversationId = context.activity.conversation?.id;
     if (!teamsConversationId) return messageResponse('Missing conversation.');
+    // Channel cards must target and read the same thread key that inbound writes.
+    const channelThreadId = conversationType === 'channel'
+      ? threadConversationId(context.activity)
+      : undefined;
+    const targetConversationId = channelThreadId ?? teamsConversationId;
     const cardActivityId = context.activity.replyToId;
     const app = this.pool.getByAppId(bot.appId);
     if (!app) return messageResponse('Teams app is not running.');
@@ -320,8 +324,17 @@ export class TeamsConnector implements Connector {
       conversationKey = group ? `${bot.appId}:${group.id}:${teamsConversationId}` : undefined;
     } else if (conversationType === 'channel') {
       const channelId = context.activity.channelData?.channel?.id?.trim();
-      const channel = channelId ? findChannelActor(this.deps.collective, channelId) : undefined;
-      conversationKey = channel ? `${bot.appId}:${channel.id}:${teamsConversationId}` : undefined;
+      const resolved = resolveChatParticipant({
+        collective: this.deps.collective,
+        appId: bot.appId,
+        aadObjectId,
+        conversationId: channelThreadId,
+        isGroup: false,
+        isChannel: true,
+        channelId,
+        options: this.options,
+      });
+      conversationKey = resolved?.key;
     } else {
       conversationKey = `${bot.appId}:${participant.id}`;
     }
@@ -369,14 +382,14 @@ export class TeamsConnector implements Connector {
         await delay(ACK_SETTLE_MS);
         if (cardActivityId) {
           try {
-            await app.api.conversations.updateActivity(teamsConversationId, cardActivityId, activity);
+            await app.api.conversations.updateActivity(targetConversationId, cardActivityId, activity);
           } catch (error) {
             // Surface the result as a follow-up when the in-place update fails.
             console.error('Teams card update failed', describeError(error));
-            await app.send(teamsConversationId, activity);
+            await app.send(targetConversationId, activity);
           }
         } else {
-          await app.send(teamsConversationId, activity);
+          await app.send(targetConversationId, activity);
         }
       } catch (error) {
         // Rendering or delivery failures are logged; the ack already went out.
@@ -407,13 +420,16 @@ export class TeamsConnector implements Connector {
     const isGroup = conversationType === 'groupChat';
     const isChannel = conversationType === 'channel';
     const teamsConversationId = context.activity.conversation?.id?.trim();
+    // Channel actions share the thread key inbound writes for the same message.
+    const channelThreadId = isChannel ? threadConversationId(context.activity) : undefined;
+    const targetConversationId = isChannel ? channelThreadId : teamsConversationId;
     const aadObjectId = readTeamsId(context.activity.from);
     const channelId = isChannel ? context.activity.channelData?.channel?.id?.trim() : undefined;
     const participant = resolveChatParticipant({
       collective: this.deps.collective,
       appId: bot.appId,
       aadObjectId,
-      conversationId: teamsConversationId,
+      conversationId: isChannel ? channelThreadId : teamsConversationId,
       isGroup,
       isChannel,
       channelId,
@@ -455,7 +471,7 @@ export class TeamsConnector implements Connector {
     if (conversationId === undefined && offset === undefined) {
       return messageResponse('Invalid switch payload.');
     }
-    if (!teamsConversationId) return messageResponse('Missing conversation.');
+    if (!targetConversationId) return messageResponse('Missing conversation.');
 
     const app = this.pool.getByAppId(bot.appId);
     if (!app) return messageResponse('Teams app is not running.');
@@ -513,13 +529,13 @@ export class TeamsConnector implements Connector {
         const activity = new MessageActivityInput().addCard('adaptive', card);
         if (cardActivityId) {
           try {
-            await app.api.conversations.updateActivity(teamsConversationId, cardActivityId, activity);
+            await app.api.conversations.updateActivity(targetConversationId, cardActivityId, activity);
           } catch (error) {
             console.error('Teams card update failed', describeError(error));
-            await app.send(teamsConversationId, activity);
+            await app.send(targetConversationId, activity);
           }
         } else {
-          await app.send(teamsConversationId, activity);
+          await app.send(targetConversationId, activity);
         }
       } catch (error) {
         console.error('Teams switch card delivery failed', describeError(error));

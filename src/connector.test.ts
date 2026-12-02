@@ -1181,16 +1181,68 @@ describe('TeamsConnector', () => {
     }
   });
 
-  it('uses the channel thread key for a switch action', async () => {
-    const { app, deps } = setup();
+  it('uses the thread key when a channel reply chain supplies the message id', async () => {
+    const { app, deps, updates } = setup();
     const factory = vi.fn<TeamsAppFactory>(() => app);
-    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-switch-'));
+    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-tool-thread-'));
     const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
     const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
     await connector.start({ callTool } as never);
     try {
       const key = 'app:team-general:19:channel@thread.tacv2;messageid=root';
       connector['state']!.legionConversations[key] = 'legion-1';
+      const [entry, handlers] = factory.mock.calls[0];
+      await handlers.onToolAction(entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-1', name: 'Alice' },
+          channelData: {
+            tenant: { id: 't' },
+            channel: { id: '19:channel@thread.tacv2', name: 'General', type: 'standard' },
+            team: { id: 'team-1', name: 'Engineering' },
+            replyChain: { id: 'root' },
+          },
+          conversation: {
+            id: '19:channel@thread.tacv2',
+            conversationType: 'channel',
+          },
+          replyToId: 'card-1',
+          value: { action: { data: { tool: 'teams__post_reaction' } } },
+        },
+      } as never);
+      await vi.waitFor(() => expect(callTool).toHaveBeenCalledWith(
+        'alice',
+        'teams__post_reaction',
+        {},
+        { conversationId: 'legion-1' },
+      ));
+      await vi.waitFor(() => expect(updates).toHaveLength(1));
+      expect(updates[0]).toMatchObject({
+        conversationId: '19:channel@thread.tacv2;messageid=root',
+        activityId: 'card-1',
+      });
+    } finally {
+      await connector.stop();
+    }
+  });
+
+  it('uses the channel thread key for a switch action', async () => {
+    const { app, deps, updates } = setup();
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-channel-switch-'));
+    const connector = new TeamsConnector({ stateDir: dir, transport: 'socket' }, deps, factory);
+    const callTool = vi.fn(async () => ({
+      result: { status: 'success', data: { conversations: [
+        { id: 'legion-2', resolvedTitle: 'Second', messageCount: 2,
+          updatedAt: '2026-11-25T00:00:00.000Z', status: 'active' },
+      ] } },
+      conversationId: 'c',
+    }));
+    await connector.start({ callTool } as never);
+    try {
+      const key = 'app:team-general:19:channel@thread.tacv2;messageid=root';
+      connector['state']!.legionConversations[key] = 'legion-1';
+      connector['state']!.legionConversationTargets['legion-1'] = key;
       const [entry, handlers] = factory.mock.calls[0];
       const response = await handlers.onConversationAction(entry, {
         send: vi.fn(),
@@ -1203,10 +1255,13 @@ describe('TeamsConnector', () => {
             replyChain: { id: 'root' },
           },
           conversation: {
-            id: '19:channel@thread.tacv2;messageid=root',
+            id: '19:channel@thread.tacv2',
             conversationType: 'channel',
           },
-          value: { action: { data: { action: 'switch', offset: 0 } } },
+          replyToId: 'card-1',
+          value: { action: { data: {
+            action: 'switch', conversationId: 'legion-2', key,
+          } } },
         },
       } as never);
       expect(response).toHaveProperty('body.type', 'application/vnd.microsoft.card.adaptive');
@@ -1215,6 +1270,15 @@ describe('TeamsConnector', () => {
         'list_conversations',
         expect.anything(),
       ));
+      await vi.waitFor(() => expect(updates).toHaveLength(1));
+      expect(updates[0]).toMatchObject({
+        conversationId: '19:channel@thread.tacv2;messageid=root',
+        activityId: 'card-1',
+      });
+      expect(connector['state']!.legionConversations[key]).toBe('legion-2');
+      expect(connector['state']!.legionConversationTargets['legion-2']).toBe(key);
+      expect(connector['state']!.legionConversations['app:team-general:19:channel@thread.tacv2'])
+        .toBeUndefined();
     } finally {
       await connector.stop();
     }
