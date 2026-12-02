@@ -206,48 +206,126 @@ export class TeamsConnector implements Connector {
       decision === 'reject' && typeof actionData.reason === 'string'
         ? actionData.reason.trim() || undefined
         : undefined;
-    const result = await handleApprovalAction({
-      ctx: this.ctx,
-      userId: participant.id,
-      decision,
-      approvalId,
-      message: reason,
-    });
-    if (result.status !== 'success') {
-      return messageResponse(`Approval failed: ${result.error ?? result.status}`);
-    }
-    const results = (result.data as {
-      results?: Array<{ approvalId?: string; outcome?: string }>;
-    } | undefined)?.results;
-    const outcome =
-      results?.find((entry) => entry.approvalId === approvalId)?.outcome ?? results?.[0]?.outcome;
-    const decided =
-      outcome === 'approve' || outcome === 'already_acknowledged'
-        ? 'approved'
-        : outcome === 'reject'
-          ? 'rejected'
-          : outcome === 'resume_pending' || outcome === 'resume_deferred'
-            ? decision === 'approve'
-              ? 'approved'
-              : 'rejected'
-            : undefined;
-    if (!decided) {
-      return messageResponse(`Approval failed: ${outcome ?? 'unknown outcome'}`);
-    }
-    const resumed = (result.data as { resumed?: ResumedItem[] } | undefined)?.resumed;
-    if (resumed?.length) {
+
+    // Ack the decision immediately. `approval_response` resumes the agent turn
+    // before it returns, which can take several seconds; waiting for it here
+    // leaves the Teams client spinning on the pressed button.
+    const optimistic = decision === 'approve' ? 'approved' : 'rejected';
+    const ctx = this.ctx;
+    const app = this.pool?.getByAppId(bot.appId);
+    const teamsConversationId = context.activity.conversation?.id;
+    const cardActivityId = context.activity.replyToId;
+    const send = (activity: MessageActivityInput) => context.send(activity);
+    const aiLabel = this.options.aiLabel;
+
+    void (async () => {
+      let card: IAdaptiveCard | undefined;
       try {
-        await sendResumed(resumed, (activity) => context.send(activity), this.options.aiLabel);
+        const result = await handleApprovalAction({
+          ctx,
+          userId: participant.id,
+          decision,
+          approvalId,
+          message: reason,
+        });
+        if (result.status !== 'success') {
+          card = decidedApprovalCard({
+            tool: actionData.tool,
+            argsText: actionData.argsText,
+            requesterId: actionData.requesterId,
+            outcome: 'error',
+            message: `Approval failed: ${result.error ?? result.status}`,
+          });
+        } else {
+          const results = (result.data as {
+            results?: Array<{ approvalId?: string; outcome?: string }>;
+          } | undefined)?.results;
+          const outcome =
+            results?.find((entry) => entry.approvalId === approvalId)?.outcome ??
+            results?.[0]?.outcome;
+          const decided =
+            outcome === 'approve'
+              ? 'approved'
+              : outcome === 'reject'
+                ? 'rejected'
+                : outcome === 'resume_pending' ||
+                    outcome === 'resume_deferred' ||
+                    outcome === 'acknowledged' ||
+                    outcome === 'already_acknowledged'
+                  ? decision === 'approve'
+                    ? 'approved'
+                    : 'rejected'
+                  : undefined;
+          if (!decided) {
+            card = decidedApprovalCard({
+              tool: actionData.tool,
+              argsText: actionData.argsText,
+              requesterId: actionData.requesterId,
+              outcome: 'error',
+              message: `Approval failed: ${outcome ?? 'unknown outcome'}`,
+            });
+          } else if (decided !== optimistic) {
+            // The recorded decision differs from the optimistic card the user
+            // already sees; correct it in place.
+            card = decidedApprovalCard({
+              tool: actionData.tool,
+              argsText: actionData.argsText,
+              requesterId: actionData.requesterId,
+              outcome: decided,
+              ...(reason === undefined ? {} : { message: reason }),
+              decidedBy: deciderName,
+            });
+          }
+          const resumed = (result.data as { resumed?: ResumedItem[] } | undefined)?.resumed;
+          if (resumed?.length) {
+            try {
+              await sendResumed(resumed, send, aiLabel);
+            } catch (error) {
+              console.error('Teams resumed delivery failed', describeError(error));
+            }
+          }
+        }
       } catch (error) {
-        console.error('Teams resumed delivery failed', describeError(error));
+        card = decidedApprovalCard({
+          tool: actionData.tool,
+          argsText: actionData.argsText,
+          requesterId: actionData.requesterId,
+          outcome: 'error',
+          message: `Approval failed: ${describeError(error)}`,
+        });
       }
-    }
+
+      if (!card) return;
+      const activity = new MessageActivityInput().addCard('adaptive', card);
+      // Teams applies the invoke response after the handler returns; updating
+      // immediately can race ahead of it.
+      await delay(ACK_SETTLE_MS);
+      try {
+        if (cardActivityId && teamsConversationId && app) {
+          await app.api.conversations.updateActivity(
+            teamsConversationId,
+            cardActivityId,
+            activity,
+          );
+        } else {
+          await send(activity);
+        }
+      } catch (error) {
+        console.error('Teams approval card update failed', describeError(error));
+        try {
+          await send(activity);
+        } catch (sendError) {
+          console.error('Teams approval card follow-up failed', describeError(sendError));
+        }
+      }
+    })();
+
     return cardResponse(
       decidedApprovalCard({
         tool: actionData.tool,
         argsText: actionData.argsText,
         requesterId: actionData.requesterId,
-        outcome: decided,
+        outcome: optimistic,
         ...(reason === undefined ? {} : { message: reason }),
         decidedBy: deciderName,
       }),
