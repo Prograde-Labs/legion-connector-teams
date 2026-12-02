@@ -1,7 +1,7 @@
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-export type ConversationType = 'personal' | 'groupChat';
+export type ConversationType = 'personal' | 'groupChat' | 'channel';
 
 export interface ConversationRecord {
   conversationId: string;
@@ -11,6 +11,12 @@ export interface ConversationRecord {
   tenantId?: string;
   serviceUrl?: string;
   displayName?: string;
+  channelId?: string;
+  channelName?: string;
+  channelType?: string;
+  teamId?: string;
+  teamName?: string;
+  rootMessageId?: string;
   updatedAt: string;
 }
 
