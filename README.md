@@ -146,7 +146,8 @@ The connector contributes four Teams tools (controlled by the `tools` option):
 
 ### Tool buttons
 
-`teams__send_card` accepts an optional `buttons` array (max 6 entries):
+`teams__send_card` accepts an optional `buttons` array (max 6 entries), and the
+card's existing actions plus the new buttons must total at most 6:
 
 ```json
 {
@@ -201,6 +202,15 @@ compact card when the result exceeds `maxCardBytes`.
 clicker's policy is `requires_approval`, the card says the tool requires approval. The
 approval flow for button tools is a follow-up.
 
+**Targeting.**
+
+- `teams__send_card` takes either a `participantId` (a user or group participant, resolved the same way as outbound `communicate`) or a raw `conversationId` that belongs to the caller's bot.
+- `teams__post_reaction` accepts a Legion message ID or a Teams activity ID as `messageId`. A raw activity ID that the connector has not recorded also needs `conversationId`.
+- `teams__update_card` accepts a Legion message ID or a Teams activity ID as `messageId`, plus an optional `conversationId` for a raw activity ID the connector has not recorded. Only messages the caller's bot sent can be updated; recorded inbound messages are rejected.
+- Reactions by Legion message ID only work on messages the connector recorded: the last streamed text segment of a turn and `deliverMessage` sends. Earlier narration segments, approval cards, and `reply()` fallbacks are not recorded.
+
+**State migration.** The state schema is now v3, which adds message records. State migrates forward automatically on load (v1/v2 to v3). An older connector binary that reads v3 state backs it up and starts empty, so a downgrade resets state.
+
 ### Updating cards
 
 `teams__update_card` replaces an existing card message in place:
@@ -230,15 +240,6 @@ Teams rate-limits message updates (practically around one per second per
 conversation), so update coarsely rather than streaming. If the update fails
 (deleted message, wrong id), the tool returns an error and does not send a new
 card.
-
-**Targeting.**
-
-- `teams__send_card` takes either a `participantId` (a user or group participant, resolved the same way as outbound `communicate`) or a raw `conversationId` that belongs to the caller's bot.
-- `teams__post_reaction` accepts a Legion message ID or a Teams activity ID as `messageId`. A raw activity ID that the connector has not recorded also needs `conversationId`.
-- `teams__update_card` accepts a Legion message ID or a Teams activity ID as `messageId`, plus an optional `conversationId` for a raw activity ID the connector has not recorded. Only messages the caller's bot sent can be updated; recorded inbound messages are rejected.
-- Reactions by Legion message ID only work on messages the connector recorded: the last streamed text segment of a turn and `deliverMessage` sends. Earlier narration segments, approval cards, and `reply()` fallbacks are not recorded.
-
-**State migration.** The state schema is now v3, which adds message records. State migrates forward automatically on load (v1/v2 to v3). An older connector binary that reads v3 state backs it up and starts empty, so a downgrade resets state.
 
 ## Chat commands
 

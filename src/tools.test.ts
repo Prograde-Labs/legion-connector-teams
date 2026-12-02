@@ -389,6 +389,28 @@ describe('teams__update_card', () => {
     expect((s.sent[0]?.activity as { id?: string }).id).toBe('act-raw');
   });
 
+  it('updates a card by a recorded outbound Legion message id', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-out',
+        direction: 'outbound',
+        legionMessageId: 'msg-out',
+      },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'msg-out',
+      card,
+    });
+    expect(result.status).toBe('success');
+    expect(result.data).toMatchObject({ conversationId: 'conv-1', activityId: 'act-out' });
+    expect((s.sent[0]?.activity as { id?: string }).id).toBe('act-out');
+  });
+
   it('applies the fallback summary and AI label', async () => {
     const s = setup({ conversations });
     recordMessage(
@@ -430,7 +452,28 @@ describe('teams__update_card', () => {
     };
     expect(
       activity.entities?.some((entity) => entity.additionalType?.includes('AIGeneratedContent')),
-    ).toBeFalsy();
+    ).not.toBe(true);
+  });
+
+  it('lets aiLabel true override the connector default of false', async () => {
+    const s = setup({ conversations, options: { aiLabel: false } });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+      aiLabel: true,
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      entities?: Array<{ additionalType?: string[] }>;
+    };
+    expect(
+      activity.entities?.some((entity) => entity.additionalType?.includes('AIGeneratedContent')),
+    ).toBe(true);
   });
 
   it('uses the supplied card as the complete card and appends buttons', async () => {
@@ -453,6 +496,11 @@ describe('teams__update_card', () => {
     const activity = s.sent[0]?.activity as {
       attachments?: Array<{ content: { actions?: unknown[] } }>;
     };
+    expect(activity.attachments?.[0]?.content).toMatchObject({
+      type: 'AdaptiveCard',
+      version: '1.4',
+      body: [{ type: 'TextBlock', text: 'Done' }],
+    });
     expect(activity.attachments?.[0]?.content?.actions).toEqual([
       {
         type: 'Action.Execute',
@@ -460,6 +508,54 @@ describe('teams__update_card', () => {
         data: { action: 'tool', tool: 'teams__list_conversations' },
       },
     ]);
+  });
+
+  it('keeps an existing action and appends one button under the cap', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [],
+        actions: [{ type: 'Action.OpenUrl', title: 'Docs', url: 'https://example.com' }],
+      },
+      buttons: [{ title: 'Refresh', tool: 'teams__list_conversations' }],
+    });
+    expect(result.status).toBe('success');
+    const activity = s.sent[0]?.activity as {
+      attachments?: Array<{ content: { actions?: unknown[] } }>;
+    };
+    expect(activity.attachments?.[0]?.content?.actions).toEqual([
+      { type: 'Action.OpenUrl', title: 'Docs', url: 'https://example.com' },
+      {
+        type: 'Action.Execute',
+        title: 'Refresh',
+        data: { action: 'tool', tool: 'teams__list_conversations' },
+      },
+    ]);
+  });
+
+  it('does not write state after a successful update', async () => {
+    const s = setup({ conversations });
+    recordMessage(
+      s.deps.state,
+      { appId: 'app', conversationId: 'conv-1', activityId: 'act-out', direction: 'outbound' },
+      10,
+    );
+    const before = JSON.stringify(s.deps.state.messages);
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-out',
+      card,
+    });
+    expect(result.status).toBe('success');
+    expect(s.deps.store.save).not.toHaveBeenCalled();
+    expect(JSON.stringify(s.deps.state.messages)).toBe(before);
   });
 
   it('rejects an unknown message id', async () => {
@@ -470,6 +566,16 @@ describe('teams__update_card', () => {
     });
     expect(result.status).toBe('error');
     expect(result.error).toContain('not found');
+  });
+
+  it('rejects a blank message id', async () => {
+    const s = setup({ conversations });
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: '   ',
+      card,
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('messageId is required');
   });
 
   it('rejects a message recorded for another bot', async () => {

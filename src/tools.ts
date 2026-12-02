@@ -82,7 +82,7 @@ function prepareCard(
   const checked = validateButtons(buttons);
   if (!checked.ok) return { ok: false, error: checked.error };
 
-  const existingActions = Array.isArray(card.actions) ? card.actions : [];
+  const existingActions: unknown[] = Array.isArray(card.actions) ? card.actions : [];
   const actions = [...existingActions, ...toolButtonActions(checked.buttons)];
   if (checked.buttons.length > 0 && actions.length > MAX_CARD_ACTIONS) {
     return {
@@ -282,14 +282,14 @@ export function updateCardTool(deps: TeamsToolDeps): Tool {
           : undefined;
 
       const caller = resolveCallerBot(deps, context.participant.id);
-      if (!caller.ok) return fail(caller.error);
+      if (!caller.ok) return fail(`teams__update_card: ${caller.error}`);
 
       const target = resolveMessageTarget(deps, caller.value.appId, {
         messageId,
         conversationId,
         direction: 'outbound',
       });
-      if (!target.ok) return fail(target.error);
+      if (!target.ok) return fail(`teams__update_card: ${target.error}`);
 
       const prepared = prepareCard(
         card as Record<string, unknown>,

@@ -337,6 +337,27 @@ describe('resolveMessageTarget', () => {
     if (!result.ok) expect(result.error).toContain('was not sent by');
   });
 
+  it('rejects an outbound Legion message when inbound is required', () => {
+    const { deps } = setup();
+    recordMessage(
+      deps.state,
+      {
+        appId: 'app',
+        conversationId: 'conv-1',
+        activityId: 'act-1',
+        direction: 'outbound',
+        legionMessageId: 'msg-1',
+      },
+      10,
+    );
+    const result = resolveMessageTarget(deps, 'app', {
+      messageId: 'msg-1',
+      direction: 'inbound',
+    });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toContain('is outbound, expected inbound');
+  });
+
   it('rejects an inbound recorded activity id even when a conversation is supplied', () => {
     const { deps } = setup({
       conversations: {
