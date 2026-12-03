@@ -523,7 +523,8 @@ export async function handleInbound(
         await deps.stateStore.save(deps.state);
         await reply(
           `This channel isn't registered with Legion yet. Ask someone with the \`pair\` tool to run ` +
-          `/pair ${outcome.code} <participant-id>. Channel ID: ${channelId}.`,
+          `\`/pair ${outcome.code}\` (or \`/pair ${outcome.code} <participant-id>\`). ` +
+          `Channel ID: ${channelId}.`,
         );
         return;
 
@@ -588,6 +589,7 @@ export async function handleInbound(
               isChannel: true,
               text,
               state: deps.state,
+              collective: deps.collective,
               ctx: deps.ctx,
               options: deps.options,
               send: reply,
@@ -641,7 +643,8 @@ export async function handleInbound(
         await deps.stateStore.save(deps.state);
         await reply(
           `This group isn't registered with Legion yet. Ask someone with the \`pair\` tool to run ` +
-          `/pair ${outcome.code} <participant-id>. Group ID: ${conversationId}.`,
+          `\`/pair ${outcome.code}\` (or \`/pair ${outcome.code} <participant-id>\`). ` +
+          `Group ID: ${conversationId}.`,
         );
         return;
 
@@ -682,6 +685,7 @@ export async function handleInbound(
               isGroup: true,
               text,
               state: deps.state,
+              collective: deps.collective,
               ctx: deps.ctx,
               options: deps.options,
               send: reply,
@@ -726,7 +730,8 @@ export async function handleInbound(
       await deps.stateStore.save(deps.state);
       await reply(
         `Not registered with Legion yet. Ask someone with the \`pair\` tool to run ` +
-        `/pair ${outcome.code} <participant-id>. Your Teams ID: ${outcome.aadObjectId}.`,
+        `\`/pair ${outcome.code}\` (or \`/pair ${outcome.code} <participant-id>\`). ` +
+        `Your Teams ID: ${outcome.aadObjectId}.`,
       );
       return;
 
@@ -769,6 +774,7 @@ export async function handleInbound(
             isFallback: outcome.kind === 'fallback',
             text,
             state: deps.state,
+            collective: deps.collective,
             ctx: deps.ctx,
             options: deps.options,
             send: reply,

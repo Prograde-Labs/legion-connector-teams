@@ -93,7 +93,12 @@ export function resolveGroupIdentity(args: {
         externalId: conversationId,
         code: rememberPendingPair(
           state,
-          { appId, connector: 'teams-group', externalId: conversationId },
+          {
+            appId,
+            connector: 'teams-group',
+            externalId: conversationId,
+            ...(name === undefined ? {} : { name, displayName: name }),
+          },
           options.pairingTtlSeconds,
           now,
         ),
@@ -175,7 +180,13 @@ export function resolveChannelIdentity(args: {
         externalId: channelId,
         code: rememberPendingPair(
           state,
-          { appId, connector: 'teams-channel', externalId: channelId },
+          {
+            appId,
+            connector: 'teams-channel',
+            externalId: channelId,
+            displayName: channelDisplayName(channelName, teamName, channelId),
+            ...(channelName === undefined ? {} : { name: channelName }),
+          },
           options.pairingTtlSeconds,
           now,
         ),
@@ -229,7 +240,12 @@ export function resolveIdentity(args: {
         aadObjectId,
         code: rememberPendingPair(
           state,
-          { appId, connector: 'teams', externalId: aadObjectId },
+          {
+            appId,
+            connector: 'teams',
+            externalId: aadObjectId,
+            ...(displayName === undefined ? {} : { name: displayName, displayName }),
+          },
           options.pairingTtlSeconds,
           now,
         ),

@@ -625,6 +625,7 @@ describe('deliverMessage channel option and cross-thread routing', () => {
       isChannel: true,
       text: '/new',
       state: s.state as never,
+      collective: s.collective,
       ctx: { callTool: vi.fn() } as unknown as ConnectorContext,
       options: resolveOptions({ stateDir: '/tmp/x' }),
       send,

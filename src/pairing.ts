@@ -7,6 +7,8 @@ export interface PendingPairKey {
   appId: string;
   connector: string;
   externalId: string;
+  displayName?: string;
+  name?: string;
 }
 
 export function generatePairCode(random: () => number = () => randomInt(0, ALPHABET.length)): string {
@@ -32,6 +34,10 @@ export function rememberPendingPair(
   pruneExpiredPairs(state, now);
   for (const [code, pair] of Object.entries(state.pendingPairs)) {
     if (pair.appId === key.appId && pair.connector === key.connector && pair.externalId === key.externalId) {
+      // A later message can fill in names that were missing when the code was
+      // first issued; keep the same code so the user does not have to re-share it.
+      if (key.displayName !== undefined) pair.displayName = key.displayName;
+      if (key.name !== undefined) pair.name = key.name;
       return code;
     }
   }
@@ -42,6 +48,8 @@ export function rememberPendingPair(
     connector: key.connector,
     externalId: key.externalId,
     expiresAt: new Date(now + ttlSeconds * 1000).toISOString(),
+    ...(key.displayName === undefined ? {} : { displayName: key.displayName }),
+    ...(key.name === undefined ? {} : { name: key.name }),
   };
   return code;
 }
