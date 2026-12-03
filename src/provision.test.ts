@@ -80,11 +80,11 @@ esac
     expect(stdout).toContain(`https://example.test/install/${appId}`);
     expect(stdout + stderr).not.toMatch(/stub-secret|operator-token|stub-password/);
     const manifest = JSON.parse(await readFile(join(workspace, '.legion/teams-apps/assistant/manifest.json'), 'utf8'));
-    expect(manifest.bots).toEqual([expect.objectContaining({ botId: appId, scopes: ['personal', 'groupChat'] })]);
-    expect(manifest.version).toBe('1.1.0');
+    expect(manifest.bots).toEqual([expect.objectContaining({ botId: appId, scopes: ['personal', 'groupChat', 'team'] })]);
+    expect(manifest.version).toBe('1.2.0');
     expect(manifest.commandLists).toEqual([
       {
-        scopes: ['personal', 'groupChat'],
+        scopes: ['personal', 'groupChat', 'team'],
         commands: [
           { title: 'new', description: 'Start a new conversation' },
           { title: 'switch', description: 'List and switch to an existing conversation' },

@@ -337,6 +337,26 @@ describe('teams__send_card', () => {
     expect(result.status).toBe('error');
     expect(result.error).toContain('max 200');
   });
+
+  it('posts a new top-level card to a channel participant', async () => {
+    const s = setup({
+      participants: [
+        { id: 'assistant', identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        { id: 'team-general', identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }] },
+      ],
+    });
+    const result = await run(sendCardTool(s.deps), s.context, {
+      participantId: 'team-general',
+      card: { type: 'AdaptiveCard', version: '1.4', body: [] },
+    });
+    expect(result.status).toBe('success');
+    expect(s.sent).toHaveLength(1);
+    expect(s.sent[0].conversationId).toBe('19:channel@thread.tacv2');
+    expect(s.deps.state.conversations['app:team-general:19:channel@thread.tacv2']).toMatchObject({
+      conversationType: 'channel',
+      channelId: '19:channel@thread.tacv2',
+    });
+  });
 });
 
 describe('teams__update_card', () => {
@@ -718,6 +738,36 @@ describe('teams__update_card', () => {
     expect(result.error).toContain('update boom');
     expect(send).toHaveBeenCalledTimes(1);
   });
+
+  it('updates a recorded channel thread card in place', async () => {
+    const threadId = '19:channel@thread.tacv2;messageid=root';
+    const s = setup({
+      conversations: {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: '19:channel@thread.tacv2',
+          channelId: '19:channel@thread.tacv2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(s.deps.state, {
+      appId: 'app',
+      conversationId: threadId,
+      activityId: 'act-msg',
+      direction: 'outbound',
+      legionMessageId: 'msg-1',
+    }, 10);
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'msg-1',
+      card: { type: 'AdaptiveCard', version: '1.4', body: [] },
+    });
+    expect(result.status).toBe('success');
+    expect(s.sent).toHaveLength(1);
+    expect(s.sent[0].conversationId).toBe(threadId);
+    expect((s.sent[0].activity as { id?: string }).id).toBe('act-msg');
+  });
 });
 
 describe('teams__post_reaction', () => {
@@ -866,6 +916,34 @@ describe('teams__post_reaction', () => {
     expect(result.status).toBe('error');
     expect(result.error).toContain('reaction failed');
   });
+
+  it('posts a reaction on a recorded channel thread message', async () => {
+    const threadId = '19:channel@thread.tacv2;messageid=root';
+    const s = setup({
+      conversations: {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: '19:channel@thread.tacv2',
+          channelId: '19:channel@thread.tacv2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(s.deps.state, {
+      appId: 'app',
+      conversationId: threadId,
+      activityId: 'act-msg',
+      direction: 'outbound',
+      legionMessageId: 'msg-1',
+    }, 10);
+    const result = await run(postReactionTool(s.deps), s.context, {
+      messageId: 'msg-1',
+      reaction: 'like',
+    });
+    expect(result.status).toBe('success');
+    expect(s.reactions.add).toHaveBeenCalledWith(threadId, 'act-msg', 'like');
+  });
 });
 
 describe('teams__list_conversations', () => {
@@ -889,6 +967,18 @@ describe('teams__list_conversations', () => {
       conversationType: 'personal',
       updatedAt: '2026-01-03T00:00:00.000Z',
     },
+    'app:team-general:19:channel@thread.tacv2;messageid=root': {
+      conversationId: '19:channel@thread.tacv2;messageid=root',
+      conversationType: 'channel',
+      externalId: '19:channel@thread.tacv2',
+      channelId: '19:channel@thread.tacv2',
+      channelName: 'General',
+      channelType: 'standard',
+      teamId: 'team-1',
+      teamName: 'Engineering',
+      rootMessageId: 'root',
+      updatedAt: '2026-01-03T00:00:00.000Z',
+    },
   };
 
   it("lists only the caller bot's conversations, newest first", async () => {
@@ -896,7 +986,31 @@ describe('teams__list_conversations', () => {
     const result = await run(listConversationsTool(s.deps), s.context, {});
     expect(result.status).toBe('success');
     const listed = (result.data as { conversations: Array<{ key: string }> }).conversations;
-    expect(listed.map((entry) => entry.key)).toEqual(['app:alice', 'app:team-eng']);
+    expect(listed.map((entry) => entry.key)).toEqual([
+      'app:team-general:19:channel@thread.tacv2;messageid=root',
+      'app:alice',
+      'app:team-eng',
+    ]);
+  });
+
+  it('lists channel records with channel metadata', async () => {
+    const s = setup({ conversations });
+    const result = await run(listConversationsTool(s.deps), s.context, {
+      conversationType: 'channel',
+    });
+    expect(result.status).toBe('success');
+    const listed = (result.data as { conversations: Array<Record<string, unknown>> }).conversations;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]).toMatchObject({
+      conversationType: 'channel',
+      externalId: '19:channel@thread.tacv2',
+      channelId: '19:channel@thread.tacv2',
+      channelName: 'General',
+      channelType: 'standard',
+      teamId: 'team-1',
+      teamName: 'Engineering',
+      rootMessageId: 'root',
+    });
   });
 
   it('filters by conversation type', async () => {
@@ -914,7 +1028,7 @@ describe('teams__list_conversations', () => {
     expect((limited.data as { conversations: unknown[] }).conversations).toHaveLength(1);
 
     const capped = await run(listConversationsTool(s.deps), s.context, { limit: 500 });
-    expect((capped.data as { conversations: unknown[] }).conversations).toHaveLength(2);
+    expect((capped.data as { conversations: unknown[] }).conversations).toHaveLength(3);
   });
 
   it('returns an empty list when the bot has no conversations', async () => {
@@ -926,7 +1040,7 @@ describe('teams__list_conversations', () => {
   it('rejects an invalid conversation type', async () => {
     const s = setup();
     const result = await run(listConversationsTool(s.deps), s.context, {
-      conversationType: 'channel',
+      conversationType: 'meeting',
     });
     expect(result.status).toBe('error');
     expect(result.error).toContain('conversationType');

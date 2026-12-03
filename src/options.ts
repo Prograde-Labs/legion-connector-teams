@@ -34,6 +34,8 @@ export interface TeamsConnectorOptions {
   streamRetryWindowMs?: number;
   maxMessageChars?: number;
   groupChats?: boolean;
+  channels?: boolean;
+  channelReplyHint?: string | null;
   groupSenderPrefix?: string | null;
   learnOutboundThread?: boolean;
   tools?: TeamsToolName[] | false;
@@ -65,6 +67,8 @@ export interface ResolvedOptions {
   streamRetryWindowMs: number;
   maxMessageChars: number;
   groupChats: boolean;
+  channels: boolean;
+  channelReplyHint: string | null;
   groupSenderPrefix: string | null;
   learnOutboundThread: boolean;
   tools: Set<TeamsToolName>;
@@ -129,6 +133,18 @@ export function resolveOptions(options: TeamsConnectorOptions): ResolvedOptions 
   if (groupSenderPrefix !== null && !groupSenderPrefix.includes('{message}')) {
     throw new Error('groupSenderPrefix must contain {message}');
   }
+  if (options.channels !== undefined && typeof options.channels !== 'boolean') {
+    throw new Error('channels must be a boolean');
+  }
+  const channelReplyHint = options.channelReplyHint === undefined
+    ? 'Reply with @{bot} to continue this thread.'
+    : options.channelReplyHint;
+  if (channelReplyHint !== null && typeof channelReplyHint !== 'string') {
+    throw new Error('channelReplyHint must be null or a string');
+  }
+  if (channelReplyHint !== null && !channelReplyHint.trim()) {
+    throw new Error('channelReplyHint must be null or a non-empty string');
+  }
   return {
     transport: options.transport ?? 'http',
     port: options.port ?? 3978,
@@ -152,6 +168,8 @@ export function resolveOptions(options: TeamsConnectorOptions): ResolvedOptions 
     streamRetryWindowMs: positiveInteger(options.streamRetryWindowMs, 60000, 'streamRetryWindowMs'),
     maxMessageChars: options.maxMessageChars ?? 20000,
     groupChats: options.groupChats ?? true,
+    channels: options.channels ?? true,
+    channelReplyHint,
     groupSenderPrefix,
     learnOutboundThread: options.learnOutboundThread ?? true,
     tools: resolveTools(options.tools),

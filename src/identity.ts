@@ -106,6 +106,92 @@ export function resolveGroupIdentity(args: {
   }
 }
 
+export interface ResolvedChannel {
+  participantId: string;
+  channelId: string;
+}
+
+export type ChannelIdentityOutcome =
+  | { kind: 'resolved'; channel: ResolvedChannel }
+  | { kind: 'pairing'; externalId: string; code: string }
+  | { kind: 'reject'; externalId: string }
+  | { kind: 'auto-provision'; externalId: string; name?: string }
+  | { kind: 'fallback'; channel: ResolvedChannel };
+
+export function provisionedChannelId(
+  channelName: string | undefined,
+  channelId: string,
+): string {
+  const base = channelName?.trim() ? channelName : 'channel';
+  return `teams-channel-${slug(base)}-${hash6(channelId)}`;
+}
+
+export function channelDisplayName(
+  channelName: string | undefined,
+  teamName: string | undefined,
+  channelId: string,
+): string {
+  const channel = channelName?.trim();
+  const team = teamName?.trim();
+  if (channel && team) return `#${channel} (${team})`;
+  if (channel) return `#${channel}`;
+  return `Teams channel ${hash6(channelId)}`;
+}
+
+export function findChannelActor(collective: CollectiveLike, channelId: string) {
+  const participant = collective.findByIdentity('teams-channel', channelId);
+  return participant?.status === 'retired' ? undefined : participant;
+}
+
+export function resolveChannelIdentity(args: {
+  collective: CollectiveLike;
+  state: TeamsState;
+  appId: string;
+  channelId: string;
+  channelName?: string;
+  teamName?: string;
+  options: ResolvedOptions;
+  now?: number;
+}): ChannelIdentityOutcome {
+  const { collective, state, appId, channelId, channelName, teamName, options, now } = args;
+
+  const found = findChannelActor(collective, channelId);
+  if (found) {
+    return { kind: 'resolved', channel: { participantId: found.id, channelId } };
+  }
+
+  if (options.unknownUserPolicy === 'fallback' && options.fallbackUserId) {
+    const fallback = collective.get(options.fallbackUserId);
+    if (fallback && (fallback.status ?? 'active') !== 'retired') {
+      return { kind: 'fallback', channel: { participantId: fallback.id, channelId } };
+    }
+    return { kind: 'reject', externalId: channelId };
+  }
+
+  switch (options.unknownUserPolicy) {
+    case 'pairing':
+      return {
+        kind: 'pairing',
+        externalId: channelId,
+        code: rememberPendingPair(
+          state,
+          { appId, connector: 'teams-channel', externalId: channelId },
+          options.pairingTtlSeconds,
+          now,
+        ),
+      };
+    case 'auto-provision':
+      return {
+        kind: 'auto-provision',
+        externalId: channelId,
+        name: channelDisplayName(channelName, teamName, channelId),
+      };
+    case 'reject':
+    case 'fallback':
+      return { kind: 'reject', externalId: channelId };
+  }
+}
+
 export function resolveIdentity(args: {
   collective: CollectiveLike;
   state: TeamsState;
@@ -176,9 +262,26 @@ export function resolveChatParticipant(args: {
   aadObjectId?: string;
   conversationId?: string;
   isGroup: boolean;
+  isChannel?: boolean;
+  channelId?: string;
   options: ResolvedOptions;
 }): ChatParticipant | undefined {
-  const { collective, appId, aadObjectId, conversationId, isGroup, options } = args;
+  const {
+    collective, appId, aadObjectId, conversationId,
+    isGroup, isChannel, channelId, options,
+  } = args;
+
+  if (isChannel) {
+    if (!conversationId || !channelId) return undefined;
+    const channel = findChannelActor(collective, channelId);
+    if (channel) {
+      return { participantId: channel.id, key: `${appId}:${channel.id}:${conversationId}` };
+    }
+    const fallback = fallbackParticipant(collective, options);
+    return fallback
+      ? { participantId: fallback.id, key: `${appId}:${fallback.id}:${conversationId}` }
+      : undefined;
+  }
 
   if (isGroup) {
     if (!conversationId) return undefined;

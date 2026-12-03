@@ -980,3 +980,211 @@ describe('runCommunicate stream resilience', () => {
     expect(send.mock.lastCall?.[0]).toMatchObject({ id: 'card-1' });
   });
 });
+
+describe('runCommunicate reply hint', () => {
+  const hint = 'Reply with @Assistant to continue this thread.';
+
+  it('appends the hint to the final text without a streamer', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      send,
+      finalTextSuffix: hint,
+    });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: `Hi\n\n${hint}`,
+    }));
+  });
+
+  it('appends the hint to a separate final response after streaming', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const emit = vi.fn();
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'partial' };
+          yield {
+            type: 'stream:done',
+            result: { status: 'success', data: { conversationId: 'thread-1', response: 'Final answer' } },
+          };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      stream: {
+        emit,
+        update() {},
+        async close() { return { id: 'act-stream' }; },
+      },
+      send,
+      finalTextSuffix: hint,
+    });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: `Final answer\n\n${hint}`,
+    }));
+  });
+
+  it('appends the hint to the final streamed segment', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const emit = vi.fn();
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      stream: {
+        emit,
+        update() {},
+        async close() { return { id: 'act-stream' }; },
+      },
+      send,
+      finalTextSuffix: hint,
+    });
+    expect(emit).toHaveBeenCalledWith(`\n\n${hint}`);
+  });
+
+  it('does not append the hint when it is disabled', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const ctx = {
+      streamTool: vi.fn(async () => ({
+        conversationId: 'conv-1',
+        gen: (async function* () {
+          yield { type: 'text_delta', delta: 'Hi' };
+          yield { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } };
+        })(),
+      })),
+    };
+    await runCommunicate({
+      ctx: ctx as never,
+      userId: 'alice',
+      botOwnerId: 'assistant',
+      text: 'hello',
+      options: resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0 }),
+      send,
+      finalTextSuffix: undefined,
+    });
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Hi' }));
+  });
+});
+
+describe('runCommunicate reply hint edge cases', () => {
+  const hint = 'Reply with @Assistant to continue this thread.';
+
+  it('appends the hint to the streamed segment when the final response echoes it', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const stream = fakeStream();
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1', response: 'Answer' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hello',
+      options: options(), stream, send,
+      finalTextSuffix: hint,
+    });
+    expect(stream.emitted).toContain(`\n\n${hint}`);
+    expect(stream.messages).toEqual([`Answer\n\n${hint}`]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not append the hint to a status error turn with a streamer', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const stream = fakeStream();
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Partial' },
+        { type: 'stream:done', result: { status: 'error', error: 'boom', data: { conversationId: 'thread-1' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hello',
+      options: options(), stream, send,
+      finalTextSuffix: hint,
+    });
+    expect(stream.emitted).not.toContain(`\n\n${hint}`);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Error: boom' }));
+    const texts = send.mock.calls.map((call) => (call[0] as { text?: string }).text ?? '');
+    expect(texts.every((text) => !text.includes(hint))).toBe(true);
+  });
+
+  it('does not append the hint to a no-streamer status error response', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Partial' },
+        { type: 'stream:done', result: { status: 'error', error: 'boom', data: { response: 'Partial answer' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hello',
+      options: options(), send,
+      finalTextSuffix: hint,
+    });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Partial' }));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ text: 'Error: boom' }));
+    const texts = send.mock.calls.map((call) => (call[0] as { text?: string }).text ?? '');
+    expect(texts.every((text) => !text.includes(hint))).toBe(true);
+  });
+
+  it('does not send the hint when the turn delivered no text', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hello',
+      options: options(), send,
+      finalTextSuffix: hint,
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('updates the delivered text in place when the streamed text was already delivered', async () => {
+    const send = vi.fn(async (_activity: unknown) => ({ id: 'act-1' }));
+    const stream = fakeStream();
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Answer' },
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'stream:done', result: { status: 'success', data: { conversationId: 'thread-1', response: 'Answer' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hello',
+      options: options(), stream, send,
+      finalTextSuffix: hint,
+    });
+    // The segment was flushed at the iteration boundary, so the hint must
+    // update that activity rather than arrive as a second message.
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'm1',
+      text: `Answer\n\n${hint}`,
+    }));
+    expect(stream.messages).toEqual(['Answer']);
+  });
+});

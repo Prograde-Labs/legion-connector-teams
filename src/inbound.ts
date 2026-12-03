@@ -8,19 +8,24 @@ import { isAwaitingApproval } from './approvals.js';
 import { runCommunicate, type TeamsStreamer } from './communicate.js';
 import type { BotEntry } from './directory.js';
 import {
+  channelDisplayName,
   findTeamsActor,
   hash6,
+  provisionedChannelId,
   provisionedGroupId,
   provisionedUserId,
   readTeamsId,
+  resolveChannelIdentity,
   resolveGroupIdentity,
   resolveIdentity,
   type ResolvedGroup,
 } from './identity.js';
 import type { ResolvedOptions } from './options.js';
+import { resolveReplyHint } from './reply-hint.js';
 import { sendText } from './render.js';
+import { unsupportedChatText } from './supported-types.js';
 import type { StateStore, TeamsState } from './state.js';
-import { recordMessage } from './tool-state.js';
+import { lookupMessageByActivityId, recordMessage } from './tool-state.js';
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
 
 export interface TeamsActivity {
@@ -28,7 +33,12 @@ export interface TeamsActivity {
   from?: { id?: string; name?: string; aadObjectId?: string };
   recipient?: { id?: string };
   conversation?: { id?: string; name?: string; conversationType?: string };
-  channelData?: { tenant?: { id?: string } };
+  channelData?: {
+    tenant?: { id?: string };
+    channel?: { id?: string; name?: string; type?: string };
+    team?: { id?: string; name?: string };
+    replyChain?: { id?: string };
+  };
   serviceUrl?: string;
   replyToId?: string;
   text?: string;
@@ -51,6 +61,36 @@ export function isBotTenant(bot: BotEntry, activity: TeamsActivity): boolean {
 }
 
 export const tenantMismatchText = 'This bot is not available in your tenant.';
+
+export function hasBotMention(activity: TeamsActivity): boolean {
+  const recipientId = activity.recipient?.id?.trim();
+  if (!recipientId) return false;
+  return (activity.entities ?? []).some(
+    (entity) => entity.type === 'mention' && entity.mentioned?.id?.trim() === recipientId,
+  );
+}
+
+export function threadConversationId(activity: TeamsActivity): string | undefined {
+  const conversationId = activity.conversation?.id?.trim();
+  if (!conversationId) return undefined;
+  if (/;messageid=/i.test(conversationId)) return conversationId;
+  const root = activity.channelData?.replyChain?.id?.trim();
+  // A bare channel id is not a thread. Treat it as missing rather than
+  // reusing the key reserved for proactive top-level channel delivery.
+  return root ? `${conversationId};messageid=${root}` : undefined;
+}
+
+/** Private and shared channels are not supported; a missing type is standard. */
+export function hasUnsupportedChannelType(activity: TeamsActivity): boolean {
+  const type = activity.channelData?.channel?.type;
+  return type === 'private' || type === 'shared';
+}
+
+function threadRootMessageId(activity: TeamsActivity, threadId: string): string | undefined {
+  const root = activity.channelData?.replyChain?.id?.trim();
+  if (root) return root;
+  return /;messageid=([^;]+)/i.exec(threadId)?.[1];
+}
 
 export interface InboundDeps {
   bot: BotEntry;
@@ -90,6 +130,29 @@ function upsertGroupConversation(
     conversationType: 'groupChat',
     externalId: group.conversationId,
     name: group.name,
+    tenantId: activity.channelData?.tenant?.id,
+    serviceUrl: activity.serviceUrl,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function upsertChannelConversation(
+  state: TeamsState,
+  key: string,
+  channelId: string,
+  threadId: string,
+  activity: TeamsActivity,
+): void {
+  state.conversations[key] = {
+    conversationId: threadId,
+    conversationType: 'channel',
+    externalId: channelId,
+    channelId,
+    channelName: activity.channelData?.channel?.name,
+    channelType: activity.channelData?.channel?.type,
+    teamId: activity.channelData?.team?.id,
+    teamName: activity.channelData?.team?.name,
+    rootMessageId: activity.channelData?.replyChain?.id,
     tenantId: activity.channelData?.tenant?.id,
     serviceUrl: activity.serviceUrl,
     updatedAt: new Date().toISOString(),
@@ -237,6 +300,74 @@ async function autoProvisionGroup(
   await reply(`Welcome, ${name}. This group is now paired as ${id}.`);
 }
 
+async function autoProvisionChannel(
+  deps: InboundDeps,
+  channelId: string,
+  channelName: string | undefined,
+  teamName: string | undefined,
+  reply: (text: string) => Promise<void>,
+): Promise<void> {
+  const id = provisionedChannelId(channelName, channelId);
+  const name = channelDisplayName(channelName, teamName, channelId);
+  const existing = deps.collective.get(id);
+
+  if (existing && (existing.type !== 'user' || existing.status === 'retired' || existing.identities?.some(
+    (identity) => identity.connector === 'teams-channel' && identity.externalId !== channelId,
+  ))) {
+    await reply(`Participant ${id} is already in use; ask an administrator to pair this channel.`);
+    return;
+  }
+
+  let provisioned;
+  const tools = {
+    ...existing?.tools,
+    communicate: 'auto',
+    approval_response: 'auto',
+    list_conversations: 'auto',
+    get_conversation: 'auto',
+    query_usage: 'auto',
+    compact_conversation: 'auto',
+  };
+  try {
+    provisioned = existing
+      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
+      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+  } catch (error) {
+    await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  if (isAwaitingApproval(provisioned.result)) {
+    await reply('Provisioning approval is pending.');
+    return;
+  }
+  if (provisioned.result.status !== 'success') {
+    await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
+    return;
+  }
+
+  let paired;
+  try {
+    paired = await deps.ctx.callTool(
+      deps.options.pairingParticipantId ?? deps.options.provisionerId,
+      'pair',
+      { participantId: id, connector: 'teams-channel', externalId: channelId },
+    );
+  } catch (error) {
+    await reply(`Pairing failed: ${error instanceof Error ? error.message : String(error)}`);
+    return;
+  }
+  if (isAwaitingApproval(paired.result)) {
+    await reply('Pairing approval is pending.');
+    return;
+  }
+  if (paired.result.status !== 'success') {
+    await reply(`Pairing failed: ${paired.result.error ?? paired.result.status}`);
+    return;
+  }
+
+  await reply(`Welcome, ${name}. This channel is now paired as ${id}.`);
+}
+
 function startTyping(context: TeamsContextLike, intervalMs: number): () => void {
   if (intervalMs <= 0) return () => undefined;
   const tick = () => context.send(new TypingActivityInput()).catch(() => undefined);
@@ -256,8 +387,12 @@ async function runTurn(args: {
   participantId: string;
   key: string;
   text: string;
+  finalTextSuffix?: string;
+  recordConversationId?: string;
 }): Promise<void> {
-  const { deps, context, participantId, key, text } = args;
+  const {
+    deps, context, participantId, key, text, finalTextSuffix, recordConversationId,
+  } = args;
   const stopTyping = startTyping(context, deps.options.typingIntervalMs);
 
   try {
@@ -268,6 +403,7 @@ async function runTurn(args: {
       text,
       conversationId: deps.state.legionConversations[key],
       options: deps.options,
+      finalTextSuffix,
       stream: context.stream,
       send: (activity) => context.send(activity),
       stopTyping,
@@ -287,7 +423,7 @@ async function runTurn(args: {
       changed = true;
     }
 
-    const teamsConversationId = context.activity.conversation?.id;
+    const teamsConversationId = recordConversationId ?? context.activity.conversation?.id;
     const inboundActivityId = context.activity.id;
     if (teamsConversationId && inboundActivityId && storedMessageId) {
       recordMessage(
@@ -337,11 +473,14 @@ export async function handleInbound(
   };
   const conversationType = activity.conversation?.conversationType;
   const isGroup = conversationType === 'groupChat';
+  const isChannel = conversationType === 'channel';
 
-  if (conversationType !== 'personal' && !(isGroup && deps.options.groupChats)) {
-    await reply(deps.options.groupChats
-      ? 'Only personal chats and group chats are supported.'
-      : 'Only personal chats are supported.');
+  if (
+    conversationType !== 'personal' &&
+    !(isGroup && deps.options.groupChats) &&
+    !(isChannel && deps.options.channels)
+  ) {
+    await reply(unsupportedChatText(deps.options));
     return;
   }
   if (!isBotTenant(deps.bot, activity)) {
@@ -352,6 +491,133 @@ export async function handleInbound(
   if (!aadObjectId) {
     await reply('Unable to read your Teams identity.');
     return;
+  }
+
+  if (isChannel) {
+    if (!hasBotMention(activity)) return;
+
+    if (hasUnsupportedChannelType(activity)) {
+      await reply('Only standard channels are supported.');
+      return;
+    }
+
+    const channelId = activity.channelData?.channel?.id?.trim();
+    const threadId = threadConversationId(activity);
+    if (!channelId || !threadId) {
+      await reply('Unable to read the channel conversation.');
+      return;
+    }
+
+    const outcome = resolveChannelIdentity({
+      collective: deps.collective,
+      state: deps.state,
+      appId: deps.bot.appId,
+      channelId,
+      channelName: activity.channelData?.channel?.name,
+      teamName: activity.channelData?.team?.name,
+      options: deps.options,
+    });
+
+    switch (outcome.kind) {
+      case 'pairing':
+        await deps.stateStore.save(deps.state);
+        await reply(
+          `This channel isn't registered with Legion yet. Ask someone with the \`pair\` tool to run ` +
+          `/pair ${outcome.code} <participant-id>. Channel ID: ${channelId}.`,
+        );
+        return;
+
+      case 'reject':
+        await reply(
+          `This channel isn't registered with Legion yet. Channel ID: ${channelId}. ` +
+          'Ask an administrator to register it.',
+        );
+        return;
+
+      case 'auto-provision':
+        await autoProvisionChannel(
+          deps,
+          channelId,
+          activity.channelData?.channel?.name,
+          activity.channelData?.team?.name,
+          reply,
+        );
+        await deps.stateStore.save(deps.state);
+        return;
+
+      case 'resolved':
+      case 'fallback': {
+        const participant = outcome.channel;
+        const key = `${deps.bot.appId}:${participant.participantId}:${threadId}`;
+        upsertChannelConversation(deps.state, key, channelId, threadId, activity);
+        // A proactive top-level post records its activity id with the Legion
+        // conversation it came from. The first reply in the new thread can
+        // continue that conversation even though the thread key is new.
+        if (deps.options.learnOutboundThread && deps.state.legionConversations[key] === undefined) {
+          const rootId = threadRootMessageId(activity, threadId);
+          const root = rootId
+            ? lookupMessageByActivityId(deps.state, rootId, deps.bot.appId)
+            : undefined;
+          const originating = root?.legionConversationId;
+          if (originating) {
+            deps.state.legionConversations[key] = originating;
+            deps.state.legionConversationTargets[originating] = key;
+          }
+        }
+        await deps.stateStore.save(deps.state);
+        deps.ctx.registry.setActive(participant.participantId, 'teams');
+
+        const text = stripBotMention(activity);
+        if (text.startsWith('/')) {
+          const sender = findTeamsActor(deps.collective, aadObjectId);
+          const stopTyping = startTyping(context, deps.options.typingIntervalMs);
+          try {
+            const handled = await handleCommand({
+              appId: deps.bot.appId,
+              participantId: participant.participantId,
+              senderParticipantId: sender?.id,
+              aadObjectId,
+              senderName: activity.from?.name,
+              conversationKey: key,
+              conversationId: threadId,
+              channelId,
+              channelName: activity.channelData?.channel?.name,
+              teamId: activity.channelData?.team?.id,
+              teamName: activity.channelData?.team?.name,
+              isFallback: outcome.kind === 'fallback',
+              isChannel: true,
+              text,
+              state: deps.state,
+              ctx: deps.ctx,
+              options: deps.options,
+              send: reply,
+              sendCard,
+              stopTyping,
+            });
+            if (handled) {
+              await deps.stateStore.save(deps.state);
+              return;
+            }
+          } finally {
+            stopTyping();
+          }
+        }
+
+        const message = text
+          ? applyGroupPrefix(deps.options.groupSenderPrefix, activity.from?.name ?? 'Unknown', text)
+          : '';
+        await runTurn({
+          deps,
+          context,
+          participantId: participant.participantId,
+          key,
+          text: message,
+          finalTextSuffix: resolveReplyHint(deps.options.channelReplyHint, deps.bot.name),
+          recordConversationId: threadId,
+        });
+        return;
+      }
+    }
   }
 
   if (isGroup) {

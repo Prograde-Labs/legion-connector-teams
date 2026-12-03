@@ -283,4 +283,39 @@ describe('StateStore', () => {
       await chmod(dir, 0o700);
     }
   });
+
+  it('round-trips a channel conversation record', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    const store = new StateStore(dir);
+    const state = emptyState();
+    state.conversations['app:team-general:19:channel@thread.tacv2;messageid=root'] = {
+      conversationId: '19:channel@thread.tacv2;messageid=root',
+      conversationType: 'channel',
+      externalId: '19:channel@thread.tacv2',
+      channelId: '19:channel@thread.tacv2',
+      channelName: 'General',
+      channelType: 'standard',
+      teamId: 'team-1',
+      teamName: 'Engineering',
+      rootMessageId: 'root',
+      tenantId: 'tenant-1',
+      serviceUrl: 'https://smba.trafficmanager.net/teams/',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    };
+    await store.save(state);
+    await expect(store.load()).resolves.toEqual(state);
+  });
+
+  it('loads v3 state with channel records without migration', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    const state = emptyState();
+    state.conversations['app:team-general:19:channel@thread.tacv2'] = {
+      conversationId: '19:channel@thread.tacv2',
+      conversationType: 'channel',
+      channelId: '19:channel@thread.tacv2',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    };
+    await writeFile(join(dir, 'state.json'), JSON.stringify(state));
+    await expect(new StateStore(dir).load()).resolves.toEqual(state);
+  });
 });

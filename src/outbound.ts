@@ -72,12 +72,31 @@ export async function deliverMessage(
       mappedKey.startsWith(`${appId}:${message.recipientId}:`))
   ) {
     record = deps.state.conversations[mappedKey];
-    if (record) recordKey = mappedKey;
+    // A channel record created before channels were disabled must not send.
+    if (record && record.conversationType === 'channel' && !deps.options.channels) {
+      record = undefined;
+    } else if (record) {
+      recordKey = mappedKey;
+    }
   }
 
   if (!record) {
+    const channelIdentity = deps.options.channels
+      ? recipient?.identities?.find((i) => i.connector === 'teams-channel')
+      : undefined;
     const groupIdentity = recipient?.identities?.find((i) => i.connector === 'teams-group');
-    if (groupIdentity) {
+    if (channelIdentity) {
+      const key = `${appId}:${message.recipientId}:${channelIdentity.externalId}`;
+      record = deps.state.conversations[key] ?? {
+        conversationId: channelIdentity.externalId,
+        conversationType: 'channel',
+        externalId: channelIdentity.externalId,
+        channelId: channelIdentity.externalId,
+        updatedAt: new Date().toISOString(),
+      };
+      deps.state.conversations[key] = record;
+      recordKey = key;
+    } else if (groupIdentity) {
       const key = `${appId}:${message.recipientId}:${groupIdentity.externalId}`;
       record = deps.state.conversations[key] ?? {
         conversationId: groupIdentity.externalId,

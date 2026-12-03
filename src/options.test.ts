@@ -142,3 +142,36 @@ describe('resolveOptions stream resilience', () => {
       .toThrow(/streamRetryWindowMs/);
   });
 });
+
+describe('resolveOptions channels', () => {
+  it('enables channels by default with the default reply hint', () => {
+    const options = resolveOptions({ stateDir: '/tmp/x' });
+    expect(options.channels).toBe(true);
+    expect(options.channelReplyHint).toBe('Reply with @{bot} to continue this thread.');
+  });
+
+  it('accepts a custom reply hint', () => {
+    expect(resolveOptions({ stateDir: '/tmp/x', channelReplyHint: 'Ping @{bot} to continue.' }).channelReplyHint)
+      .toBe('Ping @{bot} to continue.');
+  });
+
+  it('accepts null to disable the reply hint', () => {
+    expect(resolveOptions({ stateDir: '/tmp/x', channelReplyHint: null }).channelReplyHint).toBeNull();
+  });
+
+  it('can disable channels', () => {
+    expect(resolveOptions({ stateDir: '/tmp/x', channels: false }).channels).toBe(false);
+  });
+
+  it('rejects a blank or non-string reply hint', () => {
+    expect(() => resolveOptions({ stateDir: '/tmp/x', channelReplyHint: '   ' }))
+      .toThrow(/channelReplyHint/);
+    expect(() => resolveOptions({ stateDir: '/tmp/x', channelReplyHint: 42 as never }))
+      .toThrow(/channelReplyHint/);
+  });
+
+  it('rejects a non-boolean channels value', () => {
+    expect(() => resolveOptions({ stateDir: '/tmp/x', channels: 'yes' as never }))
+      .toThrow(/channels/);
+  });
+});
