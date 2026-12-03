@@ -9,7 +9,9 @@ import {
   listConversations,
 } from './conversations.js';
 import type { ConversationEntry } from './conversations.js';
+import type { CollectiveLike } from './directory.js';
 import type { ResolvedOptions } from './options.js';
+import { ensurePendingParticipant } from './provision.js';
 import { formatToolResult } from './render.js';
 import type { TeamsState } from './state.js';
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
@@ -33,6 +35,7 @@ export interface CommandDeps {
   teamName?: string;
   text: string;
   state: TeamsState;
+  collective: CollectiveLike;
   ctx: ConnectorContext;
   options: ResolvedOptions;
   send: (text: string) => Promise<void>;
@@ -96,9 +99,10 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
         return true;
       }
       const code = rest[0]?.toUpperCase();
-      const target = rest[1];
-      if (!code || !target) {
-        await deps.send('Usage: /pair <code> <participant-id>');
+      if (!code) {
+        await deps.send(
+          'Usage: `/pair <code> [participant-id]` — omit the participant ID to create one.',
+        );
         return true;
       }
       if (pairingInFlight.has(code)) {
@@ -112,6 +116,27 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
           await deps.send('Pairing code is invalid or expired.');
           return true;
         }
+        let target = rest[1];
+        let created = false;
+        if (!target) {
+          const ensured = await ensurePendingParticipant({
+            ctx: deps.ctx,
+            collective: deps.collective,
+            options: deps.options,
+            pending,
+          });
+          if (!ensured.ok) {
+            await deps.send(
+              ensured.awaitingApproval
+                ? 'Provisioning approval is pending.'
+                : ensured.error ?? 'Provisioning failed.',
+            );
+            return true;
+          }
+          target = ensured.participantId;
+          created = ensured.created;
+        }
+
         // Manual channel redemption always runs as the registered human who
         // typed the command. The configured pairing participant is an
         // auto-provisioning override and stays in effect for personal/group.
@@ -132,7 +157,10 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
               : pending.connector === 'teams-channel'
                 ? 'Teams channel'
                 : pending.connector;
-          await deps.send(`Paired ${target} with ${label} identity ${pending.externalId}.`);
+          await deps.send(
+            `Paired ${target} with ${label} identity ${pending.externalId}.` +
+              (created ? ' Created the participant.' : ''),
+          );
         } else if (isAwaitingApproval(result)) {
           await deps.send('Pairing is awaiting approval.');
         } else {
@@ -177,14 +205,14 @@ export async function handleCommand(deps: CommandDeps): Promise<boolean> {
           : '';
       await deps.send(
         'Commands:\n' +
-        '/new — start a new conversation\n' +
-        '/switch — list and switch to an existing conversation\n' +
-        '/switch <conversation-id> — switch directly\n' +
-        '/compact [instruction] — summarize/compact this conversation\n' +
-        '/context — show usage and context details\n' +
-        '/pair <code> <participant-id> — pair a pending Teams identity\n' +
-        '/whoami — show your identity\n' +
-        '/help — this message' +
+        '`/new` — start a new conversation\n' +
+        '`/switch` — list and switch to an existing conversation\n' +
+        '`/switch <conversation-id>` — switch directly\n' +
+        '`/compact [instruction]` — summarize/compact this conversation\n' +
+        '`/context` — show usage and context details\n' +
+        '`/pair <code> [participant-id]` — pair a pending Teams identity; omit the participant ID to create one\n' +
+        '`/whoami` — show your identity\n' +
+        '`/help` — this message' +
         (footer ? `\n${footer}` : ''),
       );
       return true;

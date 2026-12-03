@@ -132,6 +132,27 @@ describe('handleInbound', () => {
     expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ text: expect.stringContaining('Paired bob'), ...label }));
   });
 
+  it('creates a participant when a registered actor redeems a code without a target', async () => {
+    const s = setup([alice]);
+    const send = captureReply();
+    const deps = inboundDeps(s);
+    await handleInbound(deps, { activity: activity('hello', 'aad-9'), send });
+    const [code] = Object.keys(s.state.pendingPairs);
+    await handleInbound(deps, { activity: activity(`/pair ${code}`), send });
+    expect(s.callTool).toHaveBeenCalledWith('operator', 'create_user', expect.objectContaining({
+      name: 'Alice',
+      tools: expect.objectContaining({ communicate: 'auto', approval_response: 'auto' }),
+    }));
+    expect(s.callTool).toHaveBeenCalledWith('alice', 'pair', expect.objectContaining({
+      connector: 'teams', externalId: 'aad-9',
+    }));
+    expect(s.state.pendingPairs[code]).toBeUndefined();
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+      text: expect.stringContaining('Created the participant'),
+      ...label,
+    }));
+  });
+
   it('replies Empty message. for blank personal text', async () => {
     const s = setup([alice]);
     const send = captureReply();

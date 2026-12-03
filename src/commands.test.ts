@@ -11,16 +11,23 @@ function deps(text: string, overrides: Record<string, unknown> = {}) {
   const sent: string[] = [];
   const cards: IAdaptiveCard[] = [];
   const callTool = vi.fn(async () => ({ result: { status: 'success' }, conversationId: 'c' }));
+  const collective = {
+    list: vi.fn(() => []),
+    get: vi.fn(() => undefined),
+    findByIdentity: vi.fn(() => undefined),
+  };
   return {
     sent,
     cards,
     callTool,
+    collective,
     deps: {
       appId: 'app',
       participantId: 'alice',
       aadObjectId: 'aad-1',
       text,
       state: emptyState(),
+      collective,
       ctx: { callTool } as unknown as ConnectorContext,
       options: resolveOptions({ stateDir: '/tmp/x' }),
       send: async (value: string) => { sent.push(value); },
@@ -84,6 +91,60 @@ describe('commands', () => {
     });
     expect(sent[0]).toMatch(/Paired bob/);
     expect(d.state.pendingPairs[code]).toBeUndefined();
+  });
+
+  it('creates a participant when /pair has only a code', async () => {
+    const { deps: d, callTool, sent } = deps('/pair');
+    const code = rememberPendingPair(
+      d.state,
+      { appId: 'app', connector: 'teams', externalId: 'aad-9', name: 'Alice', displayName: 'Alice' },
+      600,
+    );
+    await handleCommand({ ...d, text: `/pair ${code}` });
+    const createdId = expect.stringMatching(/^teams-alice-/);
+    expect(callTool).toHaveBeenCalledWith('operator', 'create_user', {
+      id: createdId,
+      name: 'Alice',
+      tools: expect.objectContaining({ communicate: 'auto', approval_response: 'auto' }),
+    });
+    expect(callTool).toHaveBeenCalledWith('alice', 'pair', {
+      participantId: createdId,
+      connector: 'teams',
+      externalId: 'aad-9',
+    });
+    expect(sent[0]).toMatch(/Paired teams-alice-.* with Teams identity aad-9\. Created the participant\./);
+    expect(d.state.pendingPairs[code]).toBeUndefined();
+  });
+
+  it('shows the /pair syntax when no code is supplied', async () => {
+    const { deps: d, sent } = deps('/pair');
+    await handleCommand(d);
+    expect(sent[0]).toBe(
+      'Usage: `/pair <code> [participant-id]` — omit the participant ID to create one.',
+    );
+  });
+
+  it('refuses to auto-create over a participant with another Teams identity', async () => {
+    const { deps: d, callTool, sent } = deps('/pair');
+    const code = rememberPendingPair(
+      d.state,
+      { appId: 'app', connector: 'teams', externalId: 'aad-9', name: 'Alice', displayName: 'Alice' },
+      600,
+    );
+    const collective = {
+      list: vi.fn(() => []),
+      get: vi.fn(() => ({
+        id: 'teams-alice-1',
+        type: 'user',
+        status: 'active',
+        identities: [{ connector: 'teams', externalId: 'aad-other' }],
+      })),
+      findByIdentity: vi.fn(() => undefined),
+    };
+    await handleCommand({ ...d, collective, text: `/pair ${code}` });
+    expect(callTool).not.toHaveBeenCalled();
+    expect(sent[0]).toMatch(/already in use/);
+    expect(d.state.pendingPairs[code]).toBeDefined();
   });
 
   it.each([
@@ -236,10 +297,13 @@ describe('commands', () => {
   it('lists the new commands and group scoping in /help', async () => {
     const { deps: d, sent } = deps('/help', { isGroup: true });
     await expect(handleCommand(d)).resolves.toBe(true);
-    expect(sent[0]).toContain('/switch — list and switch to an existing conversation');
-    expect(sent[0]).toContain('/switch <conversation-id> — switch directly');
-    expect(sent[0]).toContain('/compact [instruction] — summarize/compact this conversation');
-    expect(sent[0]).toContain('/context — show usage and context details');
+    expect(sent[0]).toContain('`/switch` — list and switch to an existing conversation');
+    expect(sent[0]).toContain('`/switch <conversation-id>` — switch directly');
+    expect(sent[0]).toContain('`/compact [instruction]` — summarize/compact this conversation');
+    expect(sent[0]).toContain('`/context` — show usage and context details');
+    expect(sent[0]).toContain(
+      '`/pair <code> [participant-id]` — pair a pending Teams identity; omit the participant ID to create one',
+    );
     expect(sent[0]).toContain(
       'In a group chat, /new, /switch, /compact, and /context act on the group; /pair runs as you.',
     );

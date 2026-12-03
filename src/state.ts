@@ -25,6 +25,13 @@ export interface PendingPair {
   connector: string;
   externalId: string;
   expiresAt: string;
+  /**
+   * Display name captured when the code was issued. Used by `/pair <code>` to
+   * auto-create a participant when no explicit participant ID is supplied.
+   */
+  displayName?: string;
+  /** Name used for the participant ID slug (group/channel name, or user name). */
+  name?: string;
 }
 
 export interface MessageRecord {

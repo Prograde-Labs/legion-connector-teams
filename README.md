@@ -83,7 +83,7 @@ HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/a
 
 Each Teams-facing agent has a `teams-bot` identity whose `externalId` is its app ID. Its Legion SecretStore entry is scoped to that participant, keyed `teams-bot/<appId>`, and contains JSON `{ "appId": "...", "clientSecret": "...", "tenantId": "..." }`. Set `LEGION_SECRETS_KEY` for Legion; the connector cannot start without its SecretStore. Never commit credentials or the provisioning environment file.
 
-Users have a `teams` identity whose `externalId` is their Entra `aadObjectId` (the connector falls back to the Teams sender ID if absent). Unknown users default to receiving a pairing code. They give the code to a registered user, who runs `/pair <code> <participant-id>` in a personal chat or a group chat with the same bot. The connector calls Legion's core `pair` tool, subject to the caller's AuthEngine policy. Configure `pairingParticipantId` if another participant should make that call. Auto-provisioning requires `create_user` (or `modify_user` for an existing account) for `provisionerId` and `pair` for the pairing caller. It grants the provisioned user `communicate`, `approval_response`, `list_conversations`, `get_conversation`, `query_usage`, and `compact_conversation`.
+Users have a `teams` identity whose `externalId` is their Entra `aadObjectId` (the connector falls back to the Teams sender ID if absent). Unknown users default to receiving a pairing code. They give the code to a registered user, who runs `/pair <code>` to create a participant from the pending identity, or `/pair <code> <participant-id>` to pair it to an existing participant, in a personal chat or a group chat with the same bot. The connector calls Legion's core `pair` tool, subject to the caller's AuthEngine policy. Creating the participant uses the connector's `provisionerId` (default `operator`) and the same tool grants as auto-provisioning. Configure `pairingParticipantId` if another participant should make that call. Auto-provisioning requires `create_user` (or `modify_user` for an existing account) for `provisionerId` and `pair` for the pairing caller. It grants the provisioned user `communicate`, `approval_response`, `list_conversations`, `get_conversation`, `query_usage`, and `compact_conversation`.
 
 Existing paired users and groups are not auto-provisioned again. To enable `/switch`, `/context`, and `/compact` for an existing participant, grant the four conversation tools:
 
@@ -260,7 +260,7 @@ card.
 - `/switch <conversation-id>` — switch directly to a listed active conversation.
 - `/compact [instruction]` — compact the current conversation through the configured summarizer agent; the optional instruction overrides the default.
 - `/context` — show the current conversation title, status, message counts, and token/cost totals.
-- `/pair <code> <participant-id>` — pair a pending identity; in a group chat it runs as the registered human who typed it.
+- `/pair <code> [participant-id]` — pair a pending identity; omit the participant ID to create a participant from the pending identity. In a group chat it runs as the registered human who typed it.
 - `/whoami` — show the current participant, chat, sender, and bot app.
 - `/help` — list commands.
 - In a channel, `/new`, `/switch`, `/compact`, and `/context` act on the current channel thread; `/pair` runs as the registered human who typed it.
