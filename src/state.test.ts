@@ -95,12 +95,26 @@ describe('StateStore', () => {
       status: 'created',
       creation: { id: 'teams-request-created', name: 'Alex A', settings: { contacts: [] } },
     };
+    const blocked = {
+      ...created,
+      id: 'blocked',
+      status: 'blocked',
+      creation: { ...created.creation, id: 'teams-request-blocked' },
+    };
+    const reserved = {
+      ...created,
+      id: 'reserved',
+      status: 'reserved',
+      creation: { ...created.creation, id: 'teams-request-reserved' },
+    };
     const state = {
       ...emptyState(),
       legionConversations: { 'app:alex': 'thread' },
       accountRequests: {
         pending,
         created,
+        blocked,
+        reserved,
         nullEntry: null,
         wrongKey: pending,
         badRoute: { ...pending, id: 'badRoute', requester: { externalId: 'alex' } },
@@ -115,7 +129,7 @@ describe('StateStore', () => {
       },
     };
     await writeFile(join(dir, 'state.json'), JSON.stringify(state));
-    await expect(store.load()).resolves.toEqual({ ...state, accountRequests: { pending, created } });
+    await expect(store.load()).resolves.toEqual({ ...state, accountRequests: { pending, created, blocked, reserved } });
   });
 
   it('preserves existing maps when the account request map is malformed', async () => {
@@ -131,6 +145,13 @@ describe('StateStore', () => {
     await store.save(emptyState());
     const mode = (await stat(join(dir, 'state.json'))).mode & 0o777;
     expect(mode).toBe(0o600);
+  });
+
+  it('cleans up the temporary file after a failed rename and reports the rename error', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    await mkdir(join(dir, 'state.json'));
+    await expect(new StateStore(dir).save(emptyState())).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(await readdir(dir)).toEqual(['state.json']);
   });
 
   it('serializes overlapping saves', async () => {

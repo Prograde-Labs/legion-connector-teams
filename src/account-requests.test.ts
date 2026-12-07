@@ -53,7 +53,7 @@ function fixture() {
   const build = (state: TeamsState) => new AccountRequests({
     state, store, collective, ctx, now: () => time,
   });
-  const restart = () => build(structuredClone(snapshots.at(-1)!));
+  const restart = (state = snapshots.at(-1)!) => build(structuredClone(state));
   const advance = (ms: number) => { time += ms; };
   return {
     service: build(emptyState()), restart, snapshots, store, participants, collective,
@@ -103,7 +103,7 @@ describe('AccountRequests', () => {
     ]);
     expect(collective.findByIdentity('teams', 'aad')?.id).toBe(id);
     expect(snapshots.map((state) => state.accountRequests[request.id].status)).toEqual([
-      'pending', 'creating', 'created', 'approved',
+      'pending', 'reserved', 'creating', 'created', 'approved',
     ]);
   });
 
@@ -149,8 +149,12 @@ describe('AccountRequests', () => {
   it('does not pair before the successful creation is durable in connector state', async () => {
     const { service, store, create, pair, restart } = fixture();
     const request = await service.submit(requester, { name: 'Taylor' });
-    store.save.mockImplementationOnce(store.save.getMockImplementation()!);
-    store.save.mockRejectedValueOnce(new Error('Cannot save creation'));
+    const write = create.getMockImplementation()!;
+    create.mockImplementationOnce(async (args) => {
+      const result = await write(args);
+      store.save.mockRejectedValueOnce(new Error('Cannot save creation'));
+      return result;
+    });
     await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow('Cannot save creation');
     expect(pair).not.toHaveBeenCalled();
     expect(service.lookup(requester)?.status).toBe('creating');
@@ -161,17 +165,61 @@ describe('AccountRequests', () => {
     expect(pair).toHaveBeenCalledTimes(1);
   });
 
-  it('reopens the pending request after a definite creation denial without a participant', async () => {
+  it.each([
+    'argument scope violation: create_user.id does not match pattern',
+    'requires_approval',
+    'hidden',
+    'Unknown participant id in contacts: missing',
+    'workspaceRoot is not a directory: not-a-dir',
+    'scope.participantId.pattern is not a valid regular expression',
+  ])('reopens the pending request after a definite creation denial: %s', async (error) => {
     const { service, create, pair, restart } = fixture();
     const request = await service.submit(requester, { name: 'Taylor' });
-    create.mockResolvedValueOnce({ status: 'error', error: 'Out of scope' });
-    await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow(/out of scope/i);
+    create.mockResolvedValueOnce({ status: 'error', error });
+    await expect(service.decide(request.id, 'reviewer', {
+      ...approve, settings: {
+        contacts: ['missing'], workspaceRoot: 'not-a-dir',
+        tools: { pair: { policy: 'auto', scope: { participantId: { pattern: '[' } } } },
+      },
+    })).rejects.toThrow(error);
     const recovered = restart();
     expect(recovered.lookup(requester)).toEqual(request);
     expect(pair).not.toHaveBeenCalled();
     await expect(recovered.decide(request.id, 'next-reviewer', {
       action: 'approve', name: 'Corrected', settings: {},
     })).resolves.toMatchObject({ request: { status: 'approved', creation: { name: 'Corrected' } } });
+  });
+
+  it('keeps a reservation when core returns an error after a write that is only visible after restart', async () => {
+    const { service, restart, create, pair, participants } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const id = `teams-request-${request.id}`;
+    const coreDisk = new Map<string, DirectoryParticipant>();
+    create.mockImplementationOnce(async (args) => {
+      coreDisk.set(id, { ...args, type: 'user', status: 'active' });
+      return { status: 'error', error: 'EIO while writing participant' };
+    });
+    await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow('EIO while writing participant');
+    expect(participants.has(id)).toBe(false);
+    participants.set(id, coreDisk.get(id)!);
+    const recovered = restart();
+    expect(recovered.lookup(requester)?.status).toBe('creating');
+    await expect(recovered.decide(request.id, 'reviewer', approve)).resolves.toMatchObject({
+      request: { status: 'approved' }, changed: true,
+    });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(pair).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the reservation after an unknown rejection and a later definite denial', async () => {
+    const { service, restart, create } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    create.mockResolvedValueOnce({ status: 'rejected', message: 'Unexpected downstream rejection' });
+    await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow('Unexpected downstream rejection');
+    const recovered = restart();
+    create.mockResolvedValueOnce({ status: 'error', error: 'hidden' });
+    await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow('hidden');
+    expect(recovered.lookup(requester)?.status).toBe('creating');
   });
 
   it('reconciles a participant written before the creation call threw', async () => {
@@ -216,6 +264,80 @@ describe('AccountRequests', () => {
     participants.set(id, { id, name: 'Taylor A', type: 'user', status: 'active' });
     await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator/i);
     expect(service.lookup(requester)).toEqual(request);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it('never adopts a matching participant observed during reservation, including after restart', async () => {
+    const { service, restart, store, participants, callTool, advance } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const id = `teams-request-${request.id}`;
+    const save = store.save.getMockImplementation()!;
+    const otherParticipant = { id, name: 'Taylor A', type: 'user', status: 'active' };
+    store.save.mockImplementationOnce(async (state) => {
+      await save(state);
+      participants.set(id, otherParticipant);
+    });
+    await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator/i);
+    advance(week + 1);
+    const recovered = restart();
+    expect(recovered.lookup(requester)).toMatchObject({ id: request.id, status: 'blocked' });
+    await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator/i);
+    await expect(recovered.decide(request.id, 'reviewer', { action: 'decline' })).rejects.toThrow(/operator/i);
+    expect(participants.get(id)).toEqual(otherParticipant);
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it('does not adopt a pre-dispatch collision even if saving the block failed', async () => {
+    const { service, restart, store, participants, callTool } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const id = `teams-request-${request.id}`;
+    const save = store.save.getMockImplementation()!;
+    store.save.mockImplementationOnce(async (state) => {
+      await save(state);
+      participants.set(id, { id, name: 'Taylor A', type: 'user', status: 'active' });
+      store.save.mockRejectedValueOnce(new Error('Cannot save block'));
+    });
+    await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow('Cannot save block');
+    const recovered = restart();
+    expect(recovered.lookup(requester)?.status).toBe('reserved');
+    await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator/i);
+    expect(restart().lookup(requester)?.status).toBe('blocked');
+    expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it('never adopts a matching participant when the first create call reports an ID collision', async () => {
+    const { service, restart, create, pair, participants } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const id = `teams-request-${request.id}`;
+    create.mockImplementationOnce(async (args) => {
+      participants.set(id, { ...args, type: 'user', status: 'active' });
+      return { status: 'error', error: `Participant already exists: ${id}` };
+    });
+    await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator/i);
+    await expect(restart().decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator/i);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(pair).not.toHaveBeenCalled();
+  });
+
+  it('blocks both IDs when a loaded identity has two open partial requests', async () => {
+    const { service, restart, snapshots, participants, callTool } = fixture();
+    const first = await service.submit(requester, { name: 'First' });
+    const secondId = 'hidden-id';
+    const state = structuredClone(snapshots.at(-1)!);
+    for (const [id, status] of [[first.id, 'created'], [secondId, 'creating']] as const) {
+      const target = `teams-request-${id}`;
+      state.accountRequests[id] = {
+        ...first, id, status, creation: { id: target, name: 'Taylor A', settings: {} },
+        ...(id === secondId ? { requester: { ...requester, appId: 'other-app', conversationId: 'other-dm' } } : {}),
+      };
+      participants.set(target, { id: target, name: 'Taylor A', type: 'user', status: 'active' });
+    }
+    const recovered = restart(state);
+    expect(recovered.lookup(requester)?.id).toBe(first.id);
+    await expect(recovered.decide(secondId, 'reviewer', approve)).rejects.toThrow(/conflict.*operator/i);
+    await expect(recovered.decide(first.id, 'reviewer', approve)).rejects.toThrow(/conflict.*operator/i);
+    await recovered.submit({ ...requester, externalId: 'other' }, { name: 'Other' });
+    expect(snapshots.at(-1)!.accountRequests).toMatchObject(state.accountRequests);
     expect(callTool).not.toHaveBeenCalled();
   });
 

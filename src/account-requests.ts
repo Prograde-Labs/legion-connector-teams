@@ -26,6 +26,27 @@ type FinalStatus = 'approved' | 'declined' | 'already-paired';
 type DecisionResult = { request: AccountRequest; changed: boolean };
 type Approval = Extract<AccountReviewDecision, { action: 'approve' }>;
 
+function isDefiniteCreateFailure(error: string | undefined, reviewerId: string, { settings }: Creation): boolean {
+  if (!error) return false;
+  // ConnectorContext flattens AuthEngine and tool errors to the same result shape.
+  // Only recognize messages produced before create_user calls collective.add.
+  if (error === 'hidden' || error === 'requires_approval' ||
+      error === `Participant not found: ${reviewerId}` || error === 'Tool not found: create_user' ||
+      error === 'argument scope unavailable: workspaceRoot missing' ||
+      /^argument scope violation: create_user(?:\.|$)/.test(error)) return true;
+
+  const root = settings.workspaceRoot?.trim();
+  if (root && (error === `workspaceRoot is not a directory: ${root}` ||
+      error === `workspaceRoot does not exist: ${root}`)) return true;
+  if (settings.contacts?.some((id) => error === `Unknown participant id in contacts: ${id.trim()}`)) return true;
+
+  // validateToolsMap returns these diagnostic forms before any storage work.
+  return settings.tools !== undefined && (
+    error.startsWith('scope.') || error === 'scope argument names must be non-empty' ||
+    /^unknown constraint ".+" for /.test(error) || /^unknown argument ".+" for tool /.test(error)
+  );
+}
+
 export class AccountRequests {
   private readonly queue = new SerialQueue();
   private readonly now: () => number;
@@ -65,6 +86,8 @@ export class AccountRequests {
         throw new Error('Account request was not found or has expired');
       }
       if (!isOpenAccountRequest(current)) return { request: current, changed: false };
+      this.assertNoConflictingRequests(current);
+      if (current.status === 'blocked') throw this.collisionError(current);
       if (decision.action === 'decline') {
         if (current.status !== 'pending') throw new Error('Cannot decline after account creation has started');
         return this.finish({
@@ -93,6 +116,16 @@ export class AccountRequests {
       }
     }
     return latestFinal;
+  }
+
+  private assertNoConflictingRequests(request: AccountRequest): void {
+    const key = accountRequesterKey(request.requester);
+    const now = this.now();
+    const conflict = Object.values(this.options.state.accountRequests).some((other) =>
+      other.id !== request.id && isOpenAccountRequest(other) && !isExpiredAccountRequest(other, now) &&
+      accountRequesterKey(other.requester) === key,
+    );
+    if (conflict) throw new Error(`Conflicting open account requests for ${request.id}; ask an operator to resolve them`);
   }
 
   private async withRequestLock<T>(requester: AccountRequester, work: () => Promise<T>): Promise<T> {
@@ -134,30 +167,42 @@ export class AccountRequests {
     const owner = this.owner(request);
     if (owner && owner.id !== request.creation?.id) return this.finish(request, 'already-paired');
 
-    const starting = request.status === 'pending';
-    const creation = starting ? this.reserve(request, decision) : request.creation!;
-    if (starting) {
-      request = await this.persist({ ...request, status: 'creating', creation });
-      if (this.owner(request)) return this.finish(request, 'already-paired');
+    if (request.status === 'pending') {
+      request = await this.persist({ ...request, status: 'reserved', creation: this.reserve(request, decision) });
     }
-    if (request.status === 'creating') {
+    const creation = request.creation!;
+    if (request.status === 'reserved') {
+      // A restart at reserved proves create_user was never dispatched for this ID.
+      if (this.options.collective.get(creation.id)) return this.blockCollision(request);
+      if (this.owner(request)) return this.finish(request, 'already-paired');
+      request = await this.persist({ ...request, status: 'creating' });
+      if (this.options.collective.get(creation.id)) return this.blockCollision(request);
+      if (this.owner(request)) return this.finish(request, 'already-paired');
+      await this.create(request, reviewerId, creation, true);
+    } else if (request.status === 'creating') {
       const target = this.options.collective.get(creation.id);
       if (target) {
-        if (starting) throw new Error(`Reserved participant ${creation.id} is in use; ask an operator to resolve it`);
         this.checkTarget(request, creation, target);
       } else {
-        await this.create(request, reviewerId, creation);
+        await this.create(request, reviewerId, creation, false);
       }
-      request = await this.persist({ ...request, status: 'created' });
     }
+    if (request.status === 'creating') request = await this.persist({ ...request, status: 'created' });
     return this.pair(request, reviewerId, creation);
+  }
+
+  private async blockCollision(request: AccountRequest): Promise<never> {
+    await this.persist({ ...request, status: 'blocked' });
+    throw this.collisionError(request);
+  }
+
+  private collisionError(request: AccountRequest): Error {
+    return new Error(`Reserved participant ${reservedParticipantId(request.id)} is in use; ask an operator to resolve it`);
   }
 
   private reserve(request: AccountRequest, decision: Approval): Creation {
     const id = reservedParticipantId(request.id);
-    if (this.options.collective.get(id)) {
-      throw new Error(`Reserved participant ${id} is in use; ask an operator to resolve it`);
-    }
+    if (this.options.collective.get(id)) throw this.collisionError(request);
     if (typeof decision.name !== 'string' || !decision.name.trim()) throw new Error('Approved name is required');
     const settings = resolveProvisionedUserDefaults(decision.settings);
     if (settings === undefined) throw new Error('Approved settings are required');
@@ -173,12 +218,17 @@ export class AccountRequests {
     }
   }
 
-  private async create(request: AccountRequest, reviewerId: string, creation: Creation): Promise<void> {
+  private async create(request: AccountRequest, reviewerId: string, creation: Creation, starting: boolean): Promise<void> {
     const { result } = await this.options.ctx.callTool(reviewerId, 'create_user', {
       id: creation.id, name: creation.name, ...creation.settings,
     }, { conversationId: '' });
     if (result.status === 'success') return;
-    if ((result.status === 'error' || result.status === 'rejected') && !this.options.collective.get(creation.id)) {
+    if (starting && result.status === 'error' && result.error === `Participant already exists: ${creation.id}`) {
+      return this.blockCollision(request);
+    }
+    // A denial on retry says nothing about whether an earlier call wrote the participant.
+    if (starting && result.status === 'error' && isDefiniteCreateFailure(result.error, reviewerId, creation) &&
+        !this.options.collective.get(creation.id)) {
       const { creation: _creation, ...pending } = request;
       await this.persist({ ...pending, status: 'pending' });
     }

@@ -1,4 +1,4 @@
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { normalizeAccountRequests, type AccountRequest } from './account-request-state.js';
 
@@ -249,9 +249,14 @@ export class StateStore {
   private async write(state: TeamsState): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     const tmp = `${this.file}.${process.pid}.${tempCounter++}.tmp`;
-    await writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
-    await chmod(tmp, 0o600);
-    await rename(tmp, this.file);
+    try {
+      await writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, this.file);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   private async backup(): Promise<void> {

@@ -14,7 +14,7 @@ export interface AccountRequest {
   note?: string;
   createdAt: string;
   resolvedAt?: string;
-  status: 'pending' | 'creating' | 'created' | 'approved' | 'declined' | 'already-paired';
+  status: 'pending' | 'reserved' | 'creating' | 'created' | 'blocked' | 'approved' | 'declined' | 'already-paired';
   creation?: { id: string; name: string; settings: ProvisionedUserDefaults };
   declineReason?: string;
 }
@@ -30,11 +30,12 @@ export function reservedParticipantId(requestId: string): string {
 }
 
 export function isOpenAccountRequest(request: AccountRequest): boolean {
-  return request.status === 'pending' || request.status === 'creating' || request.status === 'created';
+  return request.status === 'pending' || request.status === 'reserved' || request.status === 'creating' ||
+    request.status === 'created' || request.status === 'blocked';
 }
 
 export function isExpiredAccountRequest(request: AccountRequest, now: number): boolean {
-  if (request.status === 'creating' || request.status === 'created') return false;
+  if (isOpenAccountRequest(request) && request.status !== 'pending') return false;
   return now - Date.parse(request.resolvedAt ?? request.createdAt) >= retentionMs;
 }
 
@@ -78,8 +79,10 @@ function isAccountRequest(value: unknown, id: string): value is AccountRequest {
   switch (value.status) {
     case 'pending':
       return value.resolvedAt === undefined && value.creation === undefined;
+    case 'reserved':
     case 'creating':
     case 'created':
+    case 'blocked':
       return value.resolvedAt === undefined && isCreation(value.creation, id);
     case 'approved':
       return isTimestamp(value.resolvedAt) && isCreation(value.creation, id);
