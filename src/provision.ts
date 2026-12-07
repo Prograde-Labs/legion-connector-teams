@@ -1,7 +1,7 @@
 // src/provision.ts
 import type { ConnectorContext, ToolResult } from '@legion-collective/core';
 import { isAwaitingApproval } from './approvals.js';
-import type { CollectiveLike } from './directory.js';
+import type { CollectiveLike, DirectoryParticipant } from './directory.js';
 import { hash6, provisionedChannelId, provisionedGroupId, provisionedUserId } from './identity.js';
 import type { ResolvedOptions } from './options.js';
 import { provisionedUserSettings } from './provision-defaults.js';
@@ -40,6 +40,27 @@ export function pendingParticipant(pending: PendingPair): PendingParticipant {
   };
 }
 
+/** Apply provisioning after the caller has checked for participant ID collisions. */
+export async function provisionUser(
+  ctx: ConnectorContext,
+  options: ResolvedOptions,
+  { id, name }: PendingParticipant,
+  existing: DirectoryParticipant | undefined,
+): Promise<{ result: ToolResult } | undefined> {
+  const defaults = options.provisionedUserDefaults;
+  if (!existing) {
+    return ctx.callTool(options.provisionerId, 'create_user', {
+      id, name, ...provisionedUserSettings(defaults),
+    });
+  }
+  if (defaults === undefined) {
+    return ctx.callTool(options.provisionerId, 'modify_user', {
+      id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
+    });
+  }
+  return undefined;
+}
+
 export interface EnsureParticipantResult {
   ok: boolean;
   participantId: string;
@@ -76,18 +97,9 @@ export async function ensurePendingParticipant(args: {
     };
   }
 
-  const defaults = args.options.provisionedUserDefaults;
-  let provisioned: { result: ToolResult } | undefined;
+  let provisioned;
   try {
-    if (!existing) {
-      provisioned = await args.ctx.callTool(args.options.provisionerId, 'create_user', {
-        id, name, ...provisionedUserSettings(defaults),
-      });
-    } else if (defaults === undefined) {
-      provisioned = await args.ctx.callTool(args.options.provisionerId, 'modify_user', {
-        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
-      });
-    }
+    provisioned = await provisionUser(args.ctx, args.options, { id, name }, existing);
   } catch (error) {
     return {
       ok: false,

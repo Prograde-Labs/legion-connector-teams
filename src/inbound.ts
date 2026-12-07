@@ -21,7 +21,7 @@ import {
   type ResolvedGroup,
 } from './identity.js';
 import type { ResolvedOptions } from './options.js';
-import { provisionedUserSettings } from './provision-defaults.js';
+import { provisionUser } from './provision.js';
 import { resolveReplyHint } from './reply-hint.js';
 import { sendText } from './render.js';
 import { unsupportedChatText } from './supported-types.js';
@@ -184,18 +184,9 @@ async function autoProvision(
     return;
   }
 
-  const defaults = deps.options.provisionedUserDefaults;
   let provisioned;
   try {
-    if (!existing) {
-      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'create_user', {
-        id, name, ...provisionedUserSettings(defaults),
-      });
-    } else if (defaults === undefined) {
-      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', {
-        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
-      });
-    }
+    provisioned = await provisionUser(deps.ctx, deps.options, { id, name }, existing);
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
@@ -249,18 +240,9 @@ async function autoProvisionGroup(
     return;
   }
 
-  const defaults = deps.options.provisionedUserDefaults;
   let provisioned;
   try {
-    if (!existing) {
-      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'create_user', {
-        id, name, ...provisionedUserSettings(defaults),
-      });
-    } else if (defaults === undefined) {
-      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', {
-        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
-      });
-    }
+    provisioned = await provisionUser(deps.ctx, deps.options, { id, name }, existing);
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
@@ -315,18 +297,9 @@ async function autoProvisionChannel(
     return;
   }
 
-  const defaults = deps.options.provisionedUserDefaults;
   let provisioned;
   try {
-    if (!existing) {
-      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'create_user', {
-        id, name, ...provisionedUserSettings(defaults),
-      });
-    } else if (defaults === undefined) {
-      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', {
-        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
-      });
-    }
+    provisioned = await provisionUser(deps.ctx, deps.options, { id, name }, existing);
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;

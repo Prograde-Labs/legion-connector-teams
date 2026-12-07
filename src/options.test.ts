@@ -15,12 +15,14 @@ describe('resolveOptions provisioned user defaults', () => {
       .toEqual(provisionedUserDefaults);
   });
 
-  it('keeps only own tool entries', () => {
-    const tools = Object.create({ inherited: 'auto' }, {
+  it('keeps own tool entries even when a tool name matches an object property', () => {
+    const tools = Object.create(null, {
       communicate: { value: 'requires_approval', enumerable: true },
+      ['__proto__']: { value: 'auto', enumerable: true },
     });
-    expect(resolveOptions({ provisionedUserDefaults: { tools } }).provisionedUserDefaults?.tools)
-      .toEqual({ communicate: 'requires_approval' });
+    const resolved = resolveOptions({ provisionedUserDefaults: { tools } }).provisionedUserDefaults?.tools;
+    expect(resolved).toEqual({ communicate: 'requires_approval', ['__proto__']: 'auto' });
+    expect(Object.getPrototypeOf(resolved)).toBe(Object.prototype);
   });
 
   it('rejects an unsupported provisioning field', () => {
@@ -42,6 +44,22 @@ describe('resolveOptions provisioned user defaults', () => {
     [{ tools: { communicate: { policy: 'deny' } } }, /provisionedUserDefaults\.tools\.communicate/],
     [{ tools: { communicate: { policy: 'auto', scope: [] } } }, /provisionedUserDefaults\.tools\.communicate/],
   ])('rejects malformed defaults %j', (provisionedUserDefaults, message) => {
+    expect(() => resolveOptions({ provisionedUserDefaults: provisionedUserDefaults as never }))
+      .toThrow(message);
+  });
+
+  class Policy {
+    policy = 'auto';
+  }
+
+  it.each([
+    ['a Map template', new Map(), /provisionedUserDefaults/],
+    ['a Date template', new Date(0), /provisionedUserDefaults/],
+    ['a class instance template', new (class {})(), /provisionedUserDefaults/],
+    ['a Map of tools', { tools: new Map() }, /provisionedUserDefaults\.tools/],
+    ['a class instance policy', { tools: { communicate: new Policy() } }, /provisionedUserDefaults\.tools\.communicate/],
+    ['a Date scope', { tools: { communicate: { policy: 'auto', scope: new Date(0) } } }, /provisionedUserDefaults\.tools\.communicate\.scope/],
+  ])('rejects %s', (_name, provisionedUserDefaults, message) => {
     expect(() => resolveOptions({ provisionedUserDefaults: provisionedUserDefaults as never }))
       .toThrow(message);
   });
