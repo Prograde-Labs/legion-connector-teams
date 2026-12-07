@@ -1,4 +1,5 @@
 import type { DetailLevel } from '@legion-collective/types';
+import { resolveProvisionedUserDefaults, type ProvisionedUserDefaults } from './provision-defaults.js';
 
 export type TeamsTransport = 'http' | 'socket';
 export type UnknownUserPolicy = 'pairing' | 'reject' | 'auto-provision' | 'fallback';
@@ -22,6 +23,7 @@ export interface TeamsConnectorOptions {
   unknownUserPolicy?: UnknownUserPolicy;
   fallbackUserId?: string;
   provisionerId?: string;
+  provisionedUserDefaults?: ProvisionedUserDefaults;
   pairingParticipantId?: string;
   pairingTtlSeconds?: number;
   maxDetail?: DetailLevel;
@@ -55,6 +57,7 @@ export interface ResolvedOptions {
   unknownUserPolicy: UnknownUserPolicy;
   fallbackUserId?: string;
   provisionerId: string;
+  provisionedUserDefaults?: ProvisionedUserDefaults;
   pairingParticipantId?: string;
   pairingTtlSeconds: number;
   maxDetail: DetailLevel;
@@ -156,6 +159,7 @@ export function resolveOptions(options: TeamsConnectorOptions): ResolvedOptions 
     unknownUserPolicy: options.unknownUserPolicy ?? 'pairing',
     fallbackUserId: options.fallbackUserId,
     provisionerId: options.provisionerId ?? 'operator',
+    provisionedUserDefaults: resolveProvisionedUserDefaults(options.provisionedUserDefaults),
     pairingParticipantId: options.pairingParticipantId,
     pairingTtlSeconds: options.pairingTtlSeconds ?? 600,
     maxDetail: options.maxDetail ?? 'standard',

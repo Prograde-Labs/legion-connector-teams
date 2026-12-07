@@ -21,6 +21,7 @@ import {
   type ResolvedGroup,
 } from './identity.js';
 import type { ResolvedOptions } from './options.js';
+import { provisionedUserSettings } from './provision-defaults.js';
 import { resolveReplyHint } from './reply-hint.js';
 import { sendText } from './render.js';
 import { unsupportedChatText } from './supported-types.js';
@@ -183,29 +184,27 @@ async function autoProvision(
     return;
   }
 
+  const defaults = deps.options.provisionedUserDefaults;
   let provisioned;
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
   try {
-    provisioned = existing
-      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
-      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+    if (!existing) {
+      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'create_user', {
+        id, name, ...provisionedUserSettings(defaults),
+      });
+    } else if (defaults === undefined) {
+      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', {
+        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
+      });
+    }
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     await reply('Provisioning approval is pending.');
     return;
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
     return;
   }
@@ -250,29 +249,27 @@ async function autoProvisionGroup(
     return;
   }
 
+  const defaults = deps.options.provisionedUserDefaults;
   let provisioned;
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
   try {
-    provisioned = existing
-      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
-      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+    if (!existing) {
+      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'create_user', {
+        id, name, ...provisionedUserSettings(defaults),
+      });
+    } else if (defaults === undefined) {
+      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', {
+        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
+      });
+    }
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     await reply('Provisioning approval is pending.');
     return;
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
     return;
   }
@@ -318,29 +315,27 @@ async function autoProvisionChannel(
     return;
   }
 
+  const defaults = deps.options.provisionedUserDefaults;
   let provisioned;
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
   try {
-    provisioned = existing
-      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
-      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+    if (!existing) {
+      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'create_user', {
+        id, name, ...provisionedUserSettings(defaults),
+      });
+    } else if (defaults === undefined) {
+      provisioned = await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', {
+        id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
+      });
+    }
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     await reply('Provisioning approval is pending.');
     return;
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
     return;
   }

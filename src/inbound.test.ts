@@ -84,6 +84,50 @@ const channelActivity = (text: string, overrides: Record<string, unknown> = {}) 
 const captureReply = () => vi.fn(async (_value: unknown) => undefined);
 const label = { entities: [expect.objectContaining({ additionalType: ['AIGeneratedContent'] })] };
 const alice = { id: 'alice', identities: [{ connector: 'teams', externalId: 'aad-1' }] };
+const provisionedUserDefaults = {
+  groups: ['teams-users'],
+  contacts: [],
+  contactGroups: ['assistants'],
+  workspaceRoot: 'teams',
+  tools: {
+    communicate: { policy: 'auto' as const, scope: { to: { enum: ['helpdesk'] } } },
+    compact_conversation: 'requires_approval' as const,
+  },
+};
+const baseUserTools = {
+  communicate: 'auto',
+  approval_response: 'auto',
+  list_conversations: 'auto',
+  get_conversation: 'auto',
+  query_usage: 'auto',
+  compact_conversation: 'auto',
+};
+const autoProvisionCases = [
+  {
+    conversation: 'personal chat',
+    message: activity('hello', 'aad-7'),
+    id: 'teams-alice-1j42jy',
+    name: 'Alice',
+    connector: 'teams',
+    externalId: 'aad-7',
+  },
+  {
+    conversation: 'group chat',
+    message: groupActivity('hello'),
+    id: 'teams-group-engineering-eqrgnh',
+    name: 'Engineering',
+    connector: 'teams-group',
+    externalId: '19:group@thread.v2',
+  },
+  {
+    conversation: 'channel',
+    message: channelActivity('hello'),
+    id: 'teams-channel-general-crajtp',
+    name: '#General (Engineering)',
+    connector: 'teams-channel',
+    externalId: '19:channel@thread.tacv2',
+  },
+];
 
 function inboundDeps(s: ReturnType<typeof setup>, options = {}) {
   return { ...s, stateStore: { save: s.save } as never,
@@ -299,32 +343,6 @@ describe('handleInbound', () => {
     expect(send).toHaveBeenCalledWith(expect.any(TypingActivityInput));
   });
 
-  it('auto-provisions then pairs an unknown user', async () => {
-    const s = setup();
-    const send = vi.fn(async (_value: unknown) => undefined);
-    await handleInbound(
-      { bot: s.bot, ctx: s.ctx, collective: s.collective, state: s.state,
-        stateStore: { save: s.save } as never,
-        options: resolveOptions({ stateDir: '/tmp/x', unknownUserPolicy: 'auto-provision' }) },
-      { activity: activity('hello', 'aad-7'), send },
-    );
-    expect(s.callTool).toHaveBeenCalledWith('operator', 'create_user', expect.objectContaining({
-      name: 'Alice',
-      tools: {
-        communicate: 'auto',
-        approval_response: 'auto',
-        list_conversations: 'auto',
-        get_conversation: 'auto',
-        query_usage: 'auto',
-        compact_conversation: 'auto',
-      },
-    }));
-    expect(s.callTool).toHaveBeenCalledWith('operator', 'pair', expect.objectContaining({
-      connector: 'teams', externalId: 'aad-7',
-    }));
-    expect(send.mock.calls[0][0]).toHaveProperty('text', expect.stringMatching(/Welcome/));
-  });
-
   it('tells rejected users how to obtain access', async () => {
     const s = setup();
     const send = vi.fn(async (_value: unknown) => undefined);
@@ -366,7 +384,10 @@ describe('handleInbound', () => {
   });
 
   it('retries pairing without recreating an already provisioned user', async () => {
-    const s = setup([{ id: 'teams-alice-1j42jy', name: 'Alice', type: 'user', tools: { search: 'auto' }, status: 'active' }]);
+    const s = setup([{
+      id: 'teams-alice-1j42jy', name: 'Alice', type: 'user', status: 'active',
+      tools: { search: 'auto', communicate: 'requires_approval' },
+    }]);
     const send = vi.fn(async (_value: unknown) => undefined);
     await handleInbound(
       { ...s, stateStore: { save: s.save } as never,
@@ -422,6 +443,47 @@ describe('handleInbound', () => {
     expect(send.mock.calls[0][0]).toHaveProperty('text', `${stage === 'pair' ? 'Pairing' : 'Provisioning'} failed: tool unavailable`);
     expect(s.streamTool).not.toHaveBeenCalled();
     expect(s.ctx.registry.setActive).not.toHaveBeenCalled();
+  });
+});
+
+describe.each(autoProvisionCases)('auto-provision in a $conversation', ({ message, id, name, connector, externalId }) => {
+  it.each([
+    { template: 'omitted', defaults: undefined, settings: { tools: baseUserTools } },
+    {
+      template: 'configured',
+      defaults: provisionedUserDefaults,
+      settings: {
+        ...provisionedUserDefaults,
+        tools: { ...baseUserTools, ...provisionedUserDefaults.tools },
+      },
+    },
+  ])('creates and pairs a participant with the template $template', async ({ defaults, settings }) => {
+    const s = setup([alice]);
+    const send = captureReply();
+    await handleInbound(
+      inboundDeps(s, { unknownUserPolicy: 'auto-provision', provisionedUserDefaults: defaults }),
+      { activity: message, send },
+    );
+    expect(s.callTool).toHaveBeenCalledTimes(2);
+    expect(s.callTool).toHaveBeenNthCalledWith(1, 'operator', 'create_user', { id, name, ...settings });
+    expect(s.callTool).toHaveBeenNthCalledWith(2, 'operator', 'pair', { participantId: id, connector, externalId });
+    expect(send.mock.calls[0][0]).toHaveProperty('text', expect.stringMatching(/Welcome/));
+    expect(s.streamTool).not.toHaveBeenCalled();
+  });
+
+  it('pairs an existing user without refreshing its settings when a template is configured', async () => {
+    const s = setup([alice, { id, name, type: 'user', status: 'active', tools: { communicate: 'requires_approval' } }]);
+    const send = captureReply();
+    await handleInbound(
+      inboundDeps(s, { unknownUserPolicy: 'auto-provision', provisionedUserDefaults }),
+      { activity: message, send },
+    );
+    expect(s.callTool).toHaveBeenCalledOnce();
+    expect(s.callTool).toHaveBeenCalledWith('operator', 'pair', {
+      participantId: id, connector, externalId,
+    });
+    expect(send.mock.calls[0][0]).toHaveProperty('text', expect.stringMatching(/Welcome/));
+    expect(s.streamTool).not.toHaveBeenCalled();
   });
 });
 
@@ -529,34 +591,6 @@ describe('handleInbound group chats', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
       text: expect.stringMatching(/19:group@thread\.v2.*administrator/i),
     }));
-  });
-
-  it('auto-provisions and pairs an unknown group', async () => {
-    const s = setup([alice]);
-    const send = captureReply();
-    await handleInbound(
-      inboundDeps(s, { unknownUserPolicy: 'auto-provision' }),
-      { activity: groupActivity('hello'), send },
-    );
-    expect(s.callTool).toHaveBeenCalledWith('operator', 'create_user', expect.objectContaining({
-      id: 'teams-group-engineering-eqrgnh',
-      name: 'Engineering',
-      tools: {
-        communicate: 'auto',
-        approval_response: 'auto',
-        list_conversations: 'auto',
-        get_conversation: 'auto',
-        query_usage: 'auto',
-        compact_conversation: 'auto',
-      },
-    }));
-    expect(s.callTool).toHaveBeenCalledWith('operator', 'pair', {
-      participantId: 'teams-group-engineering-eqrgnh',
-      connector: 'teams-group',
-      externalId: '19:group@thread.v2',
-    });
-    expect(send.mock.calls[0][0]).toHaveProperty('text', expect.stringMatching(/Welcome/));
-    expect(s.streamTool).not.toHaveBeenCalled();
   });
 
   it('isolates fallback group conversations by conversation id', async () => {
@@ -867,34 +901,6 @@ describe('handleInbound channels', () => {
     expect(send).toHaveBeenCalledWith(expect.objectContaining({
       text: expect.stringMatching(/19:channel@thread\.tacv2.*administrator/i),
     }));
-  });
-
-  it('auto-provisions and pairs an unknown channel', async () => {
-    const s = setup([alice]);
-    const send = captureReply();
-    await handleInbound(
-      inboundDeps(s, { unknownUserPolicy: 'auto-provision' }),
-      { activity: channelActivity('hello'), send },
-    );
-    expect(s.callTool).toHaveBeenCalledWith('operator', 'create_user', expect.objectContaining({
-      id: 'teams-channel-general-crajtp',
-      name: '#General (Engineering)',
-      tools: {
-        communicate: 'auto',
-        approval_response: 'auto',
-        list_conversations: 'auto',
-        get_conversation: 'auto',
-        query_usage: 'auto',
-        compact_conversation: 'auto',
-      },
-    }));
-    expect(s.callTool).toHaveBeenCalledWith('operator', 'pair', {
-      participantId: 'teams-channel-general-crajtp',
-      connector: 'teams-channel',
-      externalId: channelId,
-    });
-    expect(send.mock.calls[0][0]).toHaveProperty('text', expect.stringMatching(/Welcome/));
-    expect(s.streamTool).not.toHaveBeenCalled();
   });
 
   it('isolates fallback channel conversations by thread', async () => {

@@ -59,7 +59,8 @@ Options and defaults:
 | `groupSenderPrefix` | `"[{name}]: {message}"` | Sender prefix for group messages; `null` disables it and the template must contain `{message}`. |
 | `channels` | `true` | Enable standard team-channel participation. |
 | `channelReplyHint` | `"Reply with @{bot} to continue this thread."` | Suffix appended to the final text of channel turns; `{bot}` expands to the bot name, and `null` disables it. |
-| `provisionerId` | `operator` | Caller for auto-provisioning `create_user` or `modify_user`. |
+| `provisionerId` | `operator` | Caller for `create_user` and legacy `modify_user` during provisioning. |
+| `provisionedUserDefaults` | unset | Starting settings for users created by auto-provisioning or code-only `/pair`. |
 | `pairingParticipantId` | unset | Caller for `pair`; defaults to the sender, or the provisioner during auto-provisioning. |
 | `pairingTtlSeconds` | `600` | Pairing code lifetime. |
 | `maxDetail` | `standard` | `minimal`, `standard`, or `full`. |
@@ -83,9 +84,27 @@ HTTP listens on port 3978 by default, with each bot at `/teams/<participantId>/a
 
 Each Teams-facing agent has a `teams-bot` identity whose `externalId` is its app ID. Its Legion SecretStore entry is scoped to that participant, keyed `teams-bot/<appId>`, and contains JSON `{ "appId": "...", "clientSecret": "...", "tenantId": "..." }`. Set `LEGION_SECRETS_KEY` for Legion; the connector cannot start without its SecretStore. Never commit credentials or the provisioning environment file.
 
-Users have a `teams` identity whose `externalId` is their Entra `aadObjectId` (the connector falls back to the Teams sender ID if absent). Unknown users default to receiving a pairing code. They give the code to a registered user, who runs `/pair <code>` to create a participant from the pending identity, or `/pair <code> <participant-id>` to pair it to an existing participant, in a personal chat or a group chat with the same bot. The connector calls Legion's core `pair` tool, subject to the caller's AuthEngine policy. Creating the participant uses the connector's `provisionerId` (default `operator`) and the same tool grants as auto-provisioning. Configure `pairingParticipantId` if another participant should make that call. Auto-provisioning requires `create_user` (or `modify_user` for an existing account) for `provisionerId` and `pair` for the pairing caller. It grants the provisioned user `communicate`, `approval_response`, `list_conversations`, `get_conversation`, `query_usage`, and `compact_conversation`.
+Users have a `teams` identity whose `externalId` is their Entra `aadObjectId` (the connector falls back to the Teams sender ID if absent). Unknown users default to receiving a pairing code. They give the code to a registered user, who runs `/pair <code>` to create a participant from the pending identity, or `/pair <code> <participant-id>` to pair it to an existing participant, in a personal chat or a group chat with the same bot. The connector calls Legion's core `pair` tool, subject to the caller's AuthEngine policy. Both creation paths use `create_user` as `provisionerId` (default `operator`) and require `pair` for the pairing caller. Configure `pairingParticipantId` to choose that caller.
 
-Existing paired users and groups are not auto-provisioned again. To enable `/switch`, `/context`, and `/compact` for an existing participant, grant the four conversation tools:
+Use `provisionedUserDefaults` to set `groups`, `contacts`, `contactGroups`, `workspaceRoot`, or `tools` for newly created participants. Use `"contacts": []` to set an explicit empty contact list; omitting `contacts` leaves the Legion default in effect.
+
+```json
+{
+  "provisionedUserDefaults": {
+    "groups": ["teams-users"],
+    "contacts": [],
+    "contactGroups": ["assistants"],
+    "workspaceRoot": "teams",
+    "tools": { "compact_conversation": "requires_approval" }
+  }
+}
+```
+
+The template's `tools` map assigns Legion tool policies by name; the top-level `tools` option selects Teams connector features (`cards`, `reactions`, and `list`). The template overrides individual policies within the connector's six default `auto` grants: `communicate`, `approval_response`, `list_conversations`, `get_conversation`, `query_usage`, and `compact_conversation`.
+
+Linking an explicit `/pair` target leaves its settings in place. With a template configured, a provisioning retry that finds an existing user goes directly to pairing. If the template is omitted, provisioning retries refresh the connector's default grants on an existing user via `modify_user`.
+
+Already paired participants keep their settings. To enable `/switch`, `/context`, and `/compact` for an existing participant, grant the four conversation tools:
 
 ```json
 {

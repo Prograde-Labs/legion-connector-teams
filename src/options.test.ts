@@ -1,6 +1,52 @@
 import { describe, expect, it } from 'vitest';
 import { resolveOptions } from './options.js';
 
+describe('resolveOptions provisioned user defaults', () => {
+  it('leaves the template undefined when omitted', () => {
+    expect(resolveOptions({}).provisionedUserDefaults).toBeUndefined();
+  });
+
+  it('preserves explicit contact restrictions and scoped tool policies', () => {
+    const provisionedUserDefaults = {
+      contacts: [],
+      tools: { communicate: { policy: 'auto' as const, scope: { to: { enum: ['helpdesk'] } } } },
+    };
+    expect(resolveOptions({ provisionedUserDefaults }).provisionedUserDefaults)
+      .toEqual(provisionedUserDefaults);
+  });
+
+  it('keeps only own tool entries', () => {
+    const tools = Object.create({ inherited: 'auto' }, {
+      communicate: { value: 'requires_approval', enumerable: true },
+    });
+    expect(resolveOptions({ provisionedUserDefaults: { tools } }).provisionedUserDefaults?.tools)
+      .toEqual({ communicate: 'requires_approval' });
+  });
+
+  it('rejects an unsupported provisioning field', () => {
+    expect(() => resolveOptions({
+      provisionedUserDefaults: { operator: true } as never,
+    })).toThrow(/provisionedUserDefaults\.operator/);
+  });
+
+  it.each([
+    [null, /provisionedUserDefaults/],
+    [[], /provisionedUserDefaults/],
+    ['template', /provisionedUserDefaults/],
+    [{ groups: 'staff' }, /provisionedUserDefaults\.groups/],
+    [{ contacts: [''] }, /provisionedUserDefaults\.contacts/],
+    [{ contactGroups: [42] }, /provisionedUserDefaults\.contactGroups/],
+    [{ workspaceRoot: '  ' }, /provisionedUserDefaults\.workspaceRoot/],
+    [{ tools: [] }, /provisionedUserDefaults\.tools/],
+    [{ tools: { communicate: 'deny' } }, /provisionedUserDefaults\.tools\.communicate/],
+    [{ tools: { communicate: { policy: 'deny' } } }, /provisionedUserDefaults\.tools\.communicate/],
+    [{ tools: { communicate: { policy: 'auto', scope: [] } } }, /provisionedUserDefaults\.tools\.communicate/],
+  ])('rejects malformed defaults %j', (provisionedUserDefaults, message) => {
+    expect(() => resolveOptions({ provisionedUserDefaults: provisionedUserDefaults as never }))
+      .toThrow(message);
+  });
+});
+
 describe('resolveOptions group chat options', () => {
   it('defaults group chats on with the default attribution template', () => {
     const options = resolveOptions({ stateDir: '/tmp/x' });
