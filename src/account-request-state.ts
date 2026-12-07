@@ -1,10 +1,21 @@
 import { resolveProvisionedUserDefaults, type ProvisionedUserDefaults } from './provision-defaults.js';
+import type { ConversationType } from './state.js';
 
 export interface AccountRequester {
   appId: string;
   tenantId: string;
   externalId: string;
   conversationId: string;
+}
+
+export interface AccountReviewDelivery {
+  readonly appId: string;
+  readonly tenantId: string;
+  readonly conversationType: ConversationType;
+  readonly conversationId: string;
+  readonly activityId: string;
+  readonly channelId?: string;
+  readonly threadId?: string;
 }
 
 export interface AccountRequest {
@@ -17,6 +28,7 @@ export interface AccountRequest {
   status: 'pending' | 'reserved' | 'creating' | 'created' | 'blocked' | 'approved' | 'declined' | 'already-paired';
   creation?: { id: string; name: string; settings: ProvisionedUserDefaults };
   declineReason?: string;
+  readonly reviewDelivery?: AccountReviewDelivery;
 }
 
 const retentionMs = 7 * 24 * 60 * 60 * 1000;
@@ -58,6 +70,20 @@ export function isAccountRequester(value: unknown): value is AccountRequester {
     nonBlank(value.externalId) && nonBlank(value.conversationId);
 }
 
+export function isAccountReviewDelivery(value: unknown, requester: AccountRequester): value is AccountReviewDelivery {
+  if (!isRecord(value) || value.appId !== requester.appId || value.tenantId !== requester.tenantId ||
+      !nonBlank(value.conversationId) || !nonBlank(value.activityId) || value.activityId.trim() !== value.activityId) {
+    return false;
+  }
+  if (value.conversationType === 'channel') {
+    return value.channelId === value.conversationId && value.conversationId.trim() === value.conversationId &&
+      !value.conversationId.includes(';') &&
+      value.threadId === `${value.conversationId};messageid=${value.activityId}`;
+  }
+  return (value.conversationType === 'personal' || value.conversationType === 'groupChat') &&
+    value.channelId === undefined && value.threadId === undefined;
+}
+
 function isCreation(value: unknown, requestId: string): boolean {
   if (!isRecord(value) || value.id !== reservedParticipantId(requestId) || !nonBlank(value.name)) return false;
   try {
@@ -67,7 +93,9 @@ function isCreation(value: unknown, requestId: string): boolean {
   }
 }
 
-function isAccountRequest(value: unknown, id: string): value is AccountRequest {
+type StoredAccountRequest = Omit<AccountRequest, 'reviewDelivery'> & { reviewDelivery?: unknown };
+
+function isAccountRequest(value: unknown, id: string): value is StoredAccountRequest {
   if (!isRecord(value) || !nonBlank(id) || value.id !== id ||
       !isAccountRequester(value.requester) || !nonBlank(value.name) ||
       !isTimestamp(value.createdAt) || (value.note !== undefined && typeof value.note !== 'string')) {
@@ -99,7 +127,12 @@ export function normalizeAccountRequests(value: unknown): Record<string, Account
   if (!isRecord(value)) return {};
   const requests: Array<[string, AccountRequest]> = [];
   for (const [id, entry] of Object.entries(value)) {
-    if (isAccountRequest(entry, id)) requests.push([id, entry]);
+    if (!isAccountRequest(entry, id)) continue;
+    const { reviewDelivery, ...request } = entry;
+    // Keep the lifecycle record if its receipt is corrupt, but never accept clicks from that card.
+    requests.push([id, isAccountReviewDelivery(reviewDelivery, request.requester)
+      ? { ...request, reviewDelivery: Object.freeze({ ...reviewDelivery }) }
+      : request]);
   }
   return Object.fromEntries(requests);
 }

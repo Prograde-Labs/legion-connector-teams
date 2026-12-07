@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { ConnectorContext } from '@legion-collective/core';
 import {
-  accountRequesterKey, isAccountRequester, isExpiredAccountRequest, isOpenAccountRequest,
-  reservedParticipantId, type AccountRequest, type AccountRequester,
+  accountRequesterKey, isAccountRequester, isAccountReviewDelivery, isExpiredAccountRequest, isOpenAccountRequest,
+  reservedParticipantId, type AccountRequest, type AccountRequester, type AccountReviewDelivery,
 } from './account-request-state.js';
 import type { CollectiveLike, DirectoryParticipant } from './directory.js';
 import { resolveProvisionedUserDefaults, type ProvisionedUserDefaults } from './provision-defaults.js';
@@ -75,6 +75,30 @@ export class AccountRequests {
 
   lookup(requester: AccountRequester): AccountRequest | undefined {
     return this.findRequest(requester);
+  }
+
+  async deliverReview(
+    requestId: string, send: (request: AccountRequest) => Promise<AccountReviewDelivery>,
+  ): Promise<AccountRequest> {
+    const request = this.get(requestId);
+    if (!request) throw new Error('Account request was not found or has expired');
+    return this.withRequestLock(request.requester, async () => {
+      const current = this.get(requestId);
+      if (!current || isExpiredAccountRequest(current, this.now())) {
+        throw new Error('Account request was not found or has expired');
+      }
+      if (current.status !== 'pending') throw new Error('Account request is no longer pending');
+      this.assertNoConflictingRequests(current);
+      if (current.reviewDelivery) return current;
+
+      const delivery = await send(current);
+      if (!isAccountReviewDelivery(delivery, current.requester)) {
+        throw new Error('Invalid Teams review delivery receipt');
+      }
+      const recorded = await this.persist({ ...current, reviewDelivery: Object.freeze({ ...delivery }) });
+      if (!this.get(requestId)) throw new Error('Account request expired during review delivery');
+      return recorded;
+    });
   }
 
   async decide(requestId: string, reviewerId: string, decision: AccountReviewDecision): Promise<DecisionResult> {

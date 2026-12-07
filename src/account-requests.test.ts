@@ -1,10 +1,14 @@
 import type { ConnectorContext, ToolResult } from '@legion-collective/core';
 import { describe, expect, it, vi } from 'vitest';
+import { normalizeAccountRequests, type AccountReviewDelivery } from './account-request-state.js';
 import { AccountRequests, type AccountReviewDecision } from './account-requests.js';
 import type { DirectoryParticipant } from './directory.js';
 import { emptyState, type TeamsState } from './state.js';
 
 const requester = { appId: 'app', tenantId: 'tenant', externalId: 'aad', conversationId: 'dm' };
+const delivery: AccountReviewDelivery = {
+  appId: 'app', tenantId: 'tenant', conversationType: 'personal', conversationId: 'review-dm', activityId: 'card',
+};
 const approve: AccountReviewDecision = {
   action: 'approve', name: 'Taylor A', settings: { contacts: [], tools: {} },
 };
@@ -64,6 +68,92 @@ function fixture() {
 }
 
 describe('AccountRequests', () => {
+  it('records one review receipt across concurrent sends and reuses it after reload', async () => {
+    const { service, snapshots, restart } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const send = vi.fn(async () => ({ ...delivery }));
+    const [first, second] = await Promise.all([
+      service.deliverReview(request.id, send),
+      service.deliverReview(request.id, send),
+    ]);
+    expect(first).toEqual({ ...request, reviewDelivery: delivery });
+    expect(second).toEqual(first);
+    const stored = snapshots.at(-1)!;
+    const reloaded = restart({ ...stored, accountRequests: normalizeAccountRequests(stored.accountRequests) });
+    await expect(reloaded.deliverReview(request.id, send)).resolves.toEqual(first);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('retries a failed delivery with the same request ID', async () => {
+    const { service } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const send = vi.fn(async () => delivery).mockRejectedValueOnce(new Error('not installed'));
+    await expect(service.deliverReview(request.id, send)).rejects.toThrow('not installed');
+    expect(service.lookup(requester)).toEqual(request);
+    await expect(service.deliverReview(request.id, send)).resolves.toEqual({ ...request, reviewDelivery: delivery });
+    await service.deliverReview(request.id, send);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not expose an unsaved receipt and records a replacement on retry', async () => {
+    const { service, store, restart } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const replacement = { ...delivery, activityId: 'replacement' };
+    const send = vi.fn(async () => replacement).mockResolvedValueOnce(delivery);
+    store.save.mockRejectedValueOnce(new Error('Cannot save receipt'));
+    await expect(service.deliverReview(request.id, send)).rejects.toThrow('Cannot save receipt');
+    expect(service.lookup(requester)).toEqual(request);
+    expect(restart().lookup(requester)).toEqual(request);
+    await expect(service.deliverReview(request.id, send)).resolves.toEqual({ ...request, reviewDelivery: replacement });
+  });
+
+  it('does not send for a request closed by a preceding decision or expired before delivery', async () => {
+    const { service, advance } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const send = vi.fn(async () => delivery);
+    const decision = service.decide(request.id, 'reviewer', { action: 'decline' });
+    await expect(service.deliverReview(request.id, send)).rejects.toThrow(/pending/i);
+    await decision;
+    const next = await service.submit(requester, { name: 'Taylor' });
+    advance(week);
+    await expect(service.deliverReview(next.id, send)).rejects.toThrow(/expired/i);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('rejects delivery when another open request exists for the same Teams identity', async () => {
+    const { service, snapshots, restart } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const snapshot = snapshots.at(-1)!;
+    snapshot.accountRequests.duplicate = {
+      ...request, id: 'duplicate', requester: { ...requester, appId: 'another-bot' },
+    };
+    const send = vi.fn(async () => delivery);
+    await expect(restart().deliverReview(request.id, send)).rejects.toThrow(/conflicting open account requests/i);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('recovers the request without trusting malformed or misbound stored receipts', async () => {
+    const { service } = fixture();
+    const request = await service.submit(requester, { name: 'Taylor' });
+    const channel = {
+      ...delivery, conversationType: 'channel', conversationId: '19:channel@thread.tacv2',
+      channelId: '19:channel@thread.tacv2', threadId: '19:channel@thread.tacv2;messageid=card',
+    };
+    expect(normalizeAccountRequests({ [request.id]: { ...request, reviewDelivery: channel } })[request.id])
+      .toEqual({ ...request, reviewDelivery: channel });
+    for (const invalid of [
+      null, { ...delivery, appId: 'another-bot' }, { ...delivery, tenantId: 'another-tenant' },
+      { ...delivery, activityId: ' ' }, { ...delivery, conversationId: ' ' },
+      { ...delivery, conversationType: 'unknown' }, { ...delivery, channelId: channel.channelId },
+      { ...channel, threadId: '19:channel@thread.tacv2;messageid=other-card' },
+      { ...channel, channelId: 'another-channel' }, { ...channel, threadId: undefined },
+    ]) {
+      const loaded = normalizeAccountRequests({ [request.id]: { ...request, reviewDelivery: invalid } });
+      expect(loaded[request.id]).toEqual(request);
+      expect(loaded[request.id]).not.toHaveProperty('reviewDelivery');
+    }
+  });
+
   it('deduplicates concurrent submission across bots, retaining the original DM', async () => {
     const { service, store, restart } = fixture();
     const otherBot = { ...requester, appId: 'other-app', conversationId: 'other-dm' };

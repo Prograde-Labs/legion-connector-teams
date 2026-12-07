@@ -223,8 +223,10 @@ export class BotPool {
     if (transport.kind === 'http') await this.listen(transport.expressApp);
   }
 
-  getByAppId(appId: string): TeamsAppLike | undefined {
-    return this.apps.get(appId)?.app;
+  getByAppId(appId: string, tenantId?: string): TeamsAppLike | undefined {
+    const running = this.apps.get(appId);
+    if (tenantId !== undefined && running?.entry.credentials.tenantId !== tenantId) return undefined;
+    return running?.app;
   }
 
   ownerOf(appId: string): string | undefined {
