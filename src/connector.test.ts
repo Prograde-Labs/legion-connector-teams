@@ -1728,7 +1728,15 @@ describe('TeamsConnector account requests', () => {
       await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
       await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
       const update = s.updates.at(-1)!;
-      expect(update).toMatchObject({ conversationId: delivery.conversationId, activityId: 'card-1' });
+      // Channel cards live in a reply thread; the SDK update must target the
+      // thread conversation id, never the bare channel root.
+      const target = delivery.conversationType === 'channel'
+        ? delivery.threadId ?? delivery.conversationId
+        : delivery.conversationId;
+      expect(update).toMatchObject({ conversationId: target, activityId: 'card-1' });
+      if (delivery.conversationType === 'channel') {
+        expect(s.updates.map((entry) => entry.conversationId)).not.toContain(delivery.conversationId);
+      }
       expect(JSON.stringify(update.activity)).toContain('Account request approved');
       expect((update.activity as { attachments?: Array<{ content?: { actions?: unknown[] } }> })
         .attachments?.[0]?.content?.actions ?? []).toHaveLength(0);
@@ -1957,7 +1965,13 @@ describe('TeamsConnector account requests', () => {
         expect(fallback).toContain('Retry pairing');
         expect(fallback).not.toContain('pair denied');
         expect(fallback).not.toContain('Input.Text');
-        expect(s.sent.at(-1)!.conversationId).toBe(delivery.conversationId);
+        const target = delivery.conversationType === 'channel'
+          ? delivery.threadId ?? delivery.conversationId
+          : delivery.conversationId;
+        expect(s.sent.at(-1)!.conversationId).toBe(target);
+        if (delivery.conversationType === 'channel') {
+          expect(s.sent.map((entry) => entry.conversationId)).not.toContain(delivery.conversationId);
+        }
       } finally {
         log.mockRestore();
         await s.connector.stop();

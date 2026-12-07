@@ -14,6 +14,7 @@ import {
   isOpenAccountRequest,
   type AccountRequest,
   type AccountRequester,
+  type AccountReviewDelivery,
 } from './account-request-state.js';
 import { AccountRequests, type AccountReviewDecision } from './account-requests.js';
 import type { BotPool, CardInvokeResponse, TeamsAppLike } from './bot-pool.js';
@@ -93,6 +94,17 @@ function actionData(activity: TeamsActivity): Record<string, unknown> {
 
 function sameOrigin(left: AccountRequester, right: AccountRequester): boolean {
   return left.appId === right.appId && left.conversationId === right.conversationId;
+}
+
+/**
+ * Channel cards live in a reply thread. The SDK needs the thread conversation
+ * id to update the card or post a follow-up into that thread; the bare channel
+ * root would miss the card and post at the top level. DMs and group chats use
+ * their conversation id directly.
+ */
+function deliveryTarget(delivery: AccountReviewDelivery): string {
+  if (delivery.conversationType !== 'channel') return delivery.conversationId;
+  return delivery.threadId ?? delivery.conversationId;
 }
 
 function requestStatusText(request: AccountRequest): string {
@@ -425,6 +437,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
 
     const args = { requestId: request.id, action: decision.action };
     const app = appFor(delivery.appId, delivery.tenantId);
+    const targetConversationId = deliveryTarget(delivery);
     const updateKey = `${delivery.appId}:${delivery.conversationId}:${delivery.activityId}`;
 
     void updates.run(updateKey, async () => {
@@ -455,7 +468,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
         if (current) {
           await delay(ACK_SETTLE_MS);
           await updateCard(
-            app, delivery.conversationId, delivery.activityId,
+            app, targetConversationId, delivery.activityId,
             reviewCard(current, options), 'account review',
             reviewFallbackCard(current, options),
           );
@@ -467,7 +480,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
         const changed = (result.data as { changed?: unknown } | undefined)?.changed === true;
         await delay(ACK_SETTLE_MS);
         await updateCard(
-          app, delivery.conversationId, delivery.activityId,
+          app, targetConversationId, delivery.activityId,
           reviewCard(current, options), 'account review',
         );
         if (changed) await notifyRequester(current);
@@ -482,7 +495,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
       // Keep the existing card actionable; never echo the core error or the
       // reviewer's submitted values into a shared conversation.
       await updateCard(
-        app, delivery.conversationId, delivery.activityId,
+        app, targetConversationId, delivery.activityId,
         reviewCard(current, options), 'account review failure',
         reviewFallbackCard(current, options),
       );
