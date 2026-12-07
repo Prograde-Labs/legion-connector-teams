@@ -29,13 +29,13 @@ describe('account request cards', () => {
       expect.objectContaining({ id: 'note', maxLength: 500 }),
     ]);
     expect(card.actions).toEqual([
-      expect.objectContaining({ type: 'Action.Execute', verb: 'account-request', data: {} }),
+      expect.objectContaining({ type: 'Action.Execute', verb: 'account-request', data: { action: 'account-request' } }),
     ]);
     expect(JSON.stringify(card.body)).toMatch(/name and note.*visible/i);
     expect(JSON.stringify(card.body)).toContain('/pair ABCD1234');
   });
 
-  it('prefills JSON settings and uses only the request ID and decision in action data', () => {
+  it('prefills JSON settings and sends the route, request ID and decision in action data', () => {
     const card = accountReviewCard(pending, {
       groups: ['staff'],
       contacts: [],
@@ -65,7 +65,7 @@ describe('account request cards', () => {
     expect(approve?.actions).toEqual([
       expect.objectContaining({
         type: 'Action.Execute', verb: 'account-review', associatedInputs: 'auto',
-        data: { requestId: 'request-1', action: 'approve' },
+        data: { action: 'account-review', requestId: 'request-1', decision: 'approve' },
       }),
     ]);
   });
@@ -87,7 +87,7 @@ describe('account request cards', () => {
     expect(decline?.actions).toEqual([
       expect.objectContaining({
         type: 'Action.Execute', verb: 'account-review', associatedInputs: 'auto',
-        data: { requestId: 'request-1', action: 'decline' },
+        data: { action: 'account-review', requestId: 'request-1', decision: 'decline' },
       }),
     ]);
   });
@@ -107,13 +107,22 @@ describe('account request cards', () => {
     expect(JSON.stringify(card.body)).toContain('Check the submitted fields.');
   });
 
-  it.each(['reserved', 'creating', 'created', 'blocked', 'approved', 'declined', 'already-paired'] as const)(
+  it.each(['blocked', 'approved', 'declined', 'already-paired'] as const)(
     'makes the review card read-only when %s', (status) => {
       const card = accountReviewCard({ ...pending, status }, {});
       expect(inputs(card)).toEqual([]);
       expect(card.actions ?? []).toEqual([]);
     },
   );
+
+  it.each(['reserved', 'creating', 'created'] as const)('only offers Retry pairing when %s', (status) => {
+    const card = accountReviewCard({ ...pending, status }, {});
+    expect(inputs(card)).toEqual([]);
+    expect(card.actions).toEqual([expect.objectContaining({
+      type: 'Action.Execute', title: 'Retry pairing', associatedInputs: 'none',
+      data: { action: 'account-review', requestId: 'request-1', decision: 'approve' },
+    })]);
+  });
 
   it('displays the final decline decision and reason as text', () => {
     const card = accountReviewCard({ ...pending, status: 'declined', declineReason: pending.note }, {});
@@ -133,7 +142,9 @@ describe('account request cards', () => {
     const retry = accountRequestStatusCard('Delivery failed.', true);
     expect(inputs(retry)).toEqual([]);
     expect(retry.actions).toEqual([
-      expect.objectContaining({ type: 'Action.Execute', verb: 'account-request-retry', data: {} }),
+      expect.objectContaining({
+        type: 'Action.Execute', verb: 'account-request-retry', data: { action: 'account-request-retry' },
+      }),
     ]);
   });
 });
@@ -157,20 +168,20 @@ describe('readAccountRequestInput', () => {
 describe('readAccountReviewDecision', () => {
   it('keeps an empty contact list and uses the edited tool map verbatim', () => {
     expect(readAccountReviewDecision({
-      action: 'approve', name: ' Taylor ', contacts: '[]', tools: '{}',
+      action: 'account-review', decision: 'approve', name: ' Taylor ', contacts: '[]', tools: '{}',
     })).toEqual({ action: 'approve', name: 'Taylor', settings: { contacts: [], tools: {} } });
   });
 
   it('omits blank optional settings and treats blank tools as no grants', () => {
     expect(readAccountReviewDecision({
-      action: 'approve', name: 'Taylor', groups: ' ', contacts: ' ', contactGroups: ' ',
+      decision: 'approve', name: 'Taylor', groups: ' ', contacts: ' ', contactGroups: ' ',
       workspaceRoot: ' ', tools: ' ', operator: true, participantId: 'chosen-id',
     })).toEqual({ action: 'approve', name: 'Taylor', settings: { tools: {} } });
   });
 
   it('parses array and scoped policy JSON without merging default grants', () => {
     expect(readAccountReviewDecision({
-      action: 'approve', name: 'Taylor', groups: ' ["staff"] ', contactGroups: '[]',
+      decision: 'approve', name: 'Taylor', groups: ' ["staff"] ', contactGroups: '[]',
       workspaceRoot: ' teams ', tools: '{"communicate":{"policy":"auto","scope":{"to":{"enum":["helpdesk"]}}}}',
     })).toEqual({
       action: 'approve', name: 'Taylor', settings: {
@@ -181,7 +192,7 @@ describe('readAccountReviewDecision', () => {
   });
 
   it.each([
-    [{ action: 'other' }, /action/i],
+    [{ decision: 'other' }, /action/i],
     [{ name: '' }, /name/i],
     [{ name: 'n'.repeat(121) }, /name/i],
     [{ groups: '{}' }, /groups/i],
@@ -191,21 +202,21 @@ describe('readAccountReviewDecision', () => {
     [{ tools: '[]' }, /tools/i],
     [{ tools: 'null' }, /tools/i],
     [{ tools: '{"communicate":"deny"}' }, /tools/i],
-    [{ action: 'decline', reason: 'r'.repeat(501) }, /reason/i],
+    [{ decision: 'decline', reason: 'r'.repeat(501) }, /reason/i],
   ])('rejects invalid review input %#', (fields, error) => {
-    expect(() => readAccountReviewDecision({ action: 'approve', name: 'Taylor', ...fields })).toThrow(error);
+    expect(() => readAccountReviewDecision({ decision: 'approve', name: 'Taylor', ...fields })).toThrow(error);
   });
 
   it('does not echo malformed JSON', () => {
     expect(() => readAccountReviewDecision({
-      action: 'approve', name: 'Taylor', tools: '{secret raw text',
+      decision: 'approve', name: 'Taylor', tools: '{secret raw text',
     })).toThrow(/^tools must be valid JSON\.$/);
   });
 
   it('does not parse approval inputs when declining', () => {
     expect(readAccountReviewDecision({
-      action: 'decline', reason: ' Duplicate ', name: 42, tools: '{invalid',
+      decision: 'decline', reason: ' Duplicate ', name: 42, tools: '{invalid',
     })).toEqual({ action: 'decline', reason: 'Duplicate' });
-    expect(readAccountReviewDecision({ action: 'decline', reason: '  ' })).toEqual({ action: 'decline' });
+    expect(readAccountReviewDecision({ decision: 'decline', reason: '  ' })).toEqual({ action: 'decline' });
   });
 });

@@ -29,6 +29,7 @@ function plainText(text: string): IRichTextBlock {
   return { type: 'RichTextBlock', inlines: [{ type: 'TextRun', text }] };
 }
 
+// The Teams SDK looks up card.action.* using data.action. Reviewer choices use data.decision.
 export function accountRequestCard(suggestedName: string, code: string): IAdaptiveCard {
   return {
     type: 'AdaptiveCard',
@@ -43,22 +44,24 @@ export function accountRequestCard(suggestedName: string, code: string): IAdapti
       { type: 'Input.Text', id: 'note', label: 'Note (optional)', maxLength: MAX_NOTE_OR_REASON, isMultiline: true },
       plainText(`You can also pair directly: /pair ${code} (or /pair ${code} <participant-id>).`),
     ],
-    actions: [{ type: 'Action.Execute', title: 'Submit request', verb: 'account-request', data: {} }],
+    actions: [{
+      type: 'Action.Execute', title: 'Submit request', verb: 'account-request', data: { action: 'account-request' },
+    }],
   };
 }
 
 function reviewForm(
-  requestId: string, action: AccountReviewDecision['action'], body: NonNullable<IAdaptiveCard['body']>,
+  requestId: string, decision: AccountReviewDecision['action'], body: NonNullable<IAdaptiveCard['body']>,
 ): IShowCardAction {
   return {
     type: 'Action.ShowCard',
-    title: action === 'approve' ? 'Approve' : 'Decline',
+    title: decision === 'approve' ? 'Approve' : 'Decline',
     card: {
       type: 'AdaptiveCard',
       body,
       actions: [{
         type: 'Action.Execute', title: 'Confirm', verb: 'account-review',
-        associatedInputs: 'auto', data: { requestId, action },
+        associatedInputs: 'auto', data: { action: 'account-review', requestId, decision },
       }],
     },
   };
@@ -76,7 +79,15 @@ export function accountReviewCard(
   if (message) body.push(plainText(message));
 
   const card: IAdaptiveCard = { type: 'AdaptiveCard', version: '1.4', body };
-  if (request.status !== 'pending') return card;
+  if (request.status !== 'pending') {
+    if (request.status === 'reserved' || request.status === 'creating' || request.status === 'created') {
+      card.actions = [{
+        type: 'Action.Execute', title: 'Retry pairing', verb: 'account-review', associatedInputs: 'none',
+        data: { action: 'account-review', requestId: request.id, decision: 'approve' },
+      }];
+    }
+    return card;
+  }
 
   // An invoke gathers inputs from its own card and its ancestors, never a sibling.
   card.actions = [
@@ -117,7 +128,10 @@ export function accountRequestStatusCard(message: string, retryDelivery = false)
     version: '1.4',
     body: [plainText(message)],
     ...(retryDelivery ? {
-      actions: [{ type: 'Action.Execute', title: 'Retry delivery', verb: 'account-request-retry', data: {} }],
+      actions: [{
+        type: 'Action.Execute', title: 'Retry delivery', verb: 'account-request-retry',
+        data: { action: 'account-request-retry' },
+      }],
     } : {}),
   };
 }
@@ -165,11 +179,11 @@ export function readAccountRequestInput(data: unknown): { name: string; note?: s
 
 export function readAccountReviewDecision(data: unknown): AccountReviewDecision {
   const fields = formFields(data);
-  if (fields.action === 'decline') {
+  if (fields.decision === 'decline') {
     const reason = readText(fields.reason, 'reason', MAX_NOTE_OR_REASON);
     return reason === undefined ? { action: 'decline' } : { action: 'decline', reason };
   }
-  if (fields.action !== 'approve') throw new Error('Review action must be approve or decline.');
+  if (fields.decision !== 'approve') throw new Error('Review action must be approve or decline.');
 
   const name = readName(fields.name);
   const tools = readJson(fields.tools, 'tools');

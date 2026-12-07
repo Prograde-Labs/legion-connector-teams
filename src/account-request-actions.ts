@@ -12,6 +12,7 @@ import { matchesAccountReview, sendAccountReview } from './account-request-deliv
 import {
   isExpiredAccountRequest,
   isOpenAccountRequest,
+  isReviewableAccountRequest,
   type AccountRequest,
   type AccountRequester,
   type AccountReviewDelivery,
@@ -42,6 +43,7 @@ const disabledText = 'Account requests are not enabled for this bot.';
 const genericPendingText = 'Your account request is already pending review.';
 const invalidReviewText = 'This review card is no longer valid.';
 const expiredRequestText = 'This account request is no longer available.';
+const deliveryFailureText = 'We could not deliver your request for review.';
 
 export interface AccountRequestActionDeps {
   ctx: ConnectorContext;
@@ -129,31 +131,11 @@ function requestStatusText(request: AccountRequest): string {
 }
 
 function requesterStatusCard(request: AccountRequest): IAdaptiveCard {
-  return accountRequestStatusCard(
-    requestStatusText(request),
-    request.status === 'pending' && request.reviewDelivery === undefined,
-  );
+  return accountRequestStatusCard(requestStatusText(request), canRetryDelivery(request));
 }
 
-function reviewCard(request: AccountRequest, options: ResolvedOptions): IAdaptiveCard {
-  const card = accountReviewCard(request, options.provisionedUserDefaults ?? {});
-  if (request.status !== 'creating' && request.status !== 'created') return card;
-  return {
-    ...card,
-    actions: [{
-      type: 'Action.Execute',
-      title: 'Retry pairing',
-      verb: 'account-review',
-      data: { requestId: request.id, action: 'approve' },
-    }],
-  };
-}
-
-/** A failed card update must never publish a form or submitted values. */
-function reviewFallbackCard(request: AccountRequest, options: ResolvedOptions): IAdaptiveCard {
-  return request.status === 'pending'
-    ? accountRequestStatusCard('Account request pending review.')
-    : reviewCard(request, options);
+function canRetryDelivery(request: AccountRequest): boolean {
+  return isReviewableAccountRequest(request) && request.reviewDelivery === undefined;
 }
 
 function requesterFromActivity(bot: BotEntry, activity: TeamsActivity): AccountRequester | undefined {
@@ -183,6 +165,19 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
 
   const appFor = (appId: string, tenantId: string): TeamsAppLike | undefined =>
     deps.pool.getByAppId(appId, tenantId);
+  const reviewCard = (request: AccountRequest) => accountReviewCard(request, options.provisionedUserDefaults ?? {});
+  const reviewFallbackCard = (request: AccountRequest) => request.status === 'pending'
+    ? accountRequestStatusCard('Account request pending review.')
+    : reviewCard(request);
+  const deliveryFallbackCard = () => accountRequestStatusCard(`${deliveryFailureText} Send a message in this DM for the current status.`);
+
+  function deliveryFailureCard(request: AccountRequest): IAdaptiveCard {
+    const current = service.lookup(request.requester);
+    if (current?.id !== request.id) return accountRequestStatusCard(expiredRequestText);
+    return canRetryDelivery(current)
+      ? accountRequestStatusCard(`${deliveryFailureText} Tap Retry delivery.`, true)
+      : requesterStatusCard(current);
+  }
 
   async function updateCard(
     app: TeamsAppLike | undefined,
@@ -206,7 +201,8 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
       }
     }
     try {
-      await app.send(conversationId, new MessageActivityInput().addCard('adaptive', fallback));
+      // A follow-up has no recorded review receipt. Keep it informational.
+      await app.send(conversationId, new MessageActivityInput().addCard('adaptive', { ...fallback, actions: [] }));
     } catch (error) {
       console.error(`[teams] ${label}: follow-up failed`, describeError(error));
     }
@@ -320,10 +316,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
         console.error(`[teams] Account request ${request.id}: review delivery failed`, describeError(error));
         await updateCard(
           app, request.requester.conversationId, cardActivityId,
-          accountRequestStatusCard(
-            'We could not deliver your request for review. Tap Retry delivery.', true,
-          ),
-          'account request delivery failure',
+          deliveryFailureCard(request), 'account request delivery failure', deliveryFallbackCard(),
         );
       }
     })();
@@ -350,7 +343,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
     if (!sameOrigin(request.requester, requester)) {
       return cardResponse(accountRequestStatusCard(genericPendingText));
     }
-    if (request.status !== 'pending' || request.reviewDelivery) {
+    if (!canRetryDelivery(request)) {
       return cardResponse(requesterStatusCard(request));
     }
 
@@ -371,8 +364,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
         console.error(`[teams] Account request ${request.id}: review delivery retry failed`, describeError(error));
         await updateCard(
           app, request.requester.conversationId, cardActivityId,
-          accountRequestStatusCard('We could not deliver your request for review. Try again later.', true),
-          'account request delivery retry failure',
+          deliveryFailureCard(request), 'account request delivery retry failure', deliveryFallbackCard(),
         );
       }
     })();
@@ -386,23 +378,27 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
     const reviewError = reviewCheck(bot, activity);
     if (reviewError) return messageResponse(reviewError);
     const aadObjectId = readTeamsId(activity.from);
-    const participant = aadObjectId ? findTeamsActor(collective, aadObjectId) : undefined;
+    if (!aadObjectId) return messageResponse('Not registered.');
+    const participant = findTeamsActor(collective, aadObjectId);
     // Only a real paired human can act; a group, channel, fallback user, or
     // bot owner identity is never accepted as the reviewer.
-    if (!participant || participant.type !== 'user') return messageResponse('Not registered.');
+    if (participant?.type !== 'user' || (participant.status ?? 'active') !== 'active') {
+      return messageResponse('Not registered.');
+    }
+    const reviewerId = participant.id;
 
     const data = actionData(activity);
     const requestId = typeof data.requestId === 'string' ? data.requestId.trim() : '';
     if (!requestId) return messageResponse('Missing account request.');
-    const rawAction = data.action;
-    if (rawAction !== 'approve' && rawAction !== 'decline') {
+    const rawDecision = data.decision;
+    if (rawDecision !== 'approve' && rawDecision !== 'decline') {
       return messageResponse('Invalid review action.');
     }
 
     const request = Object.hasOwn(state.accountRequests, requestId)
       ? state.accountRequests[requestId]
       : undefined;
-    if (!request || isExpiredAccountRequest(request, Date.now())) {
+    if (!request || isExpiredAccountRequest(request, Date.now(), collective)) {
       return messageResponse(expiredRequestText);
     }
     const delivery = request.reviewDelivery;
@@ -410,7 +406,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
       return messageResponse(invalidReviewText);
     }
     if (!isOpenAccountRequest(request)) {
-      return cardResponse(reviewCard(request, options));
+      return cardResponse(reviewCard(request));
     }
     if (request.status === 'blocked') {
       return messageResponse('This account request is blocked and needs operator attention.');
@@ -418,9 +414,12 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
 
     let decision: AccountReviewDecision;
     try {
+      if (rawDecision === 'approve' && Buffer.byteLength(JSON.stringify(data), 'utf8') > options.maxCardBytes) {
+        return messageResponse('Check the review fields and try again.');
+      }
       if (request.status !== 'pending') {
         // Retries after creation use the saved reservation, never card inputs.
-        if (rawAction !== 'approve' || !request.creation) {
+        if (rawDecision !== 'approve' || !request.creation) {
           return messageResponse('This account request can only retry pairing.');
         }
         decision = {
@@ -441,14 +440,19 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
     const updateKey = `${delivery.appId}:${delivery.conversationId}:${delivery.activityId}`;
 
     void updates.run(updateKey, async () => {
+      // The preceding update can wait on Teams I/O while this sender's pairing changes.
+      const actor = findTeamsActor(collective, aadObjectId);
+      if (actor?.id !== reviewerId || actor.type !== 'user' || (actor.status ?? 'active') !== 'active') return;
+      if (state.accountRequests[request.id]?.reviewDelivery !== delivery) return;
+
       let result: ToolResult;
       verifiedInvocations.set(args, {
         requestId: request.id,
-        reviewerId: participant.id,
+        reviewerId,
         decision,
       });
       try {
-        const call = await ctx.callTool(participant.id, ACCOUNT_REVIEW_TOOL, args, {
+        const call = await ctx.callTool(reviewerId, ACCOUNT_REVIEW_TOOL, args, {
           conversationId: '',
         });
         result = call.result;
@@ -465,14 +469,6 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
         : undefined;
       if (!current || current.reviewDelivery !== delivery) {
         console.error(`[teams] Account request ${request.id}: review receipt changed before completion`);
-        if (current) {
-          await delay(ACK_SETTLE_MS);
-          await updateCard(
-            app, targetConversationId, delivery.activityId,
-            reviewCard(current, options), 'account review',
-            reviewFallbackCard(current, options),
-          );
-        }
         return;
       }
 
@@ -481,7 +477,7 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
         await delay(ACK_SETTLE_MS);
         await updateCard(
           app, targetConversationId, delivery.activityId,
-          reviewCard(current, options), 'account review',
+          reviewCard(current), 'account review',
         );
         if (changed) await notifyRequester(current);
         return;
@@ -496,13 +492,13 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
       // reviewer's submitted values into a shared conversation.
       await updateCard(
         app, targetConversationId, delivery.activityId,
-        reviewCard(current, options), 'account review failure',
-        reviewFallbackCard(current, options),
+        reviewCard(current), 'account review failure',
+        reviewFallbackCard(current),
       );
     });
 
     return messageResponse(
-      request.status === 'created' || request.status === 'creating'
+      request.status !== 'pending'
         ? 'Retrying account pairing…'
         : 'Reviewing account request…',
     );

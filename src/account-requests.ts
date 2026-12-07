@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { ConnectorContext } from '@legion-collective/core';
 import {
   accountRequesterKey, isAccountRequester, isAccountReviewDelivery, isExpiredAccountRequest, isOpenAccountRequest,
+  isReviewableAccountRequest,
   reservedParticipantId, type AccountRequest, type AccountRequester, type AccountReviewDelivery,
 } from './account-request-state.js';
 import type { CollectiveLike, DirectoryParticipant } from './directory.js';
@@ -84,10 +85,10 @@ export class AccountRequests {
     if (!request) throw new Error('Account request was not found or has expired');
     return this.withRequestLock(request.requester, async () => {
       const current = this.get(requestId);
-      if (!current || isExpiredAccountRequest(current, this.now())) {
+      if (!current || this.isExpired(current, this.now())) {
         throw new Error('Account request was not found or has expired');
       }
-      if (current.status !== 'pending') throw new Error('Account request is no longer pending');
+      if (!isReviewableAccountRequest(current)) throw new Error('Account request is no longer reviewable');
       this.assertNoConflictingRequests(current);
       if (current.reviewDelivery) return current;
 
@@ -106,7 +107,7 @@ export class AccountRequests {
     if (!request) throw new Error('Account request was not found or has expired');
     return this.withRequestLock(request.requester, async () => {
       const current = this.get(requestId);
-      if (!current || isExpiredAccountRequest(current, this.now())) {
+      if (!current || this.isExpired(current, this.now())) {
         throw new Error('Account request was not found or has expired');
       }
       if (!isOpenAccountRequest(current)) return { request: current, changed: false };
@@ -128,12 +129,16 @@ export class AccountRequests {
     return Object.hasOwn(accountRequests, id) ? accountRequests[id] : undefined;
   }
 
+  private isExpired(request: AccountRequest, now: number): boolean {
+    return isExpiredAccountRequest(request, now, this.options.collective);
+  }
+
   private findRequest(requester: AccountRequester, openOnly = false): AccountRequest | undefined {
     const key = accountRequesterKey(requester);
     const now = this.now();
     let latestFinal: AccountRequest | undefined;
     for (const request of Object.values(this.options.state.accountRequests)) {
-      if (accountRequesterKey(request.requester) !== key || isExpiredAccountRequest(request, now)) continue;
+      if (accountRequesterKey(request.requester) !== key || this.isExpired(request, now)) continue;
       if (isOpenAccountRequest(request)) return request;
       if (!openOnly && (!latestFinal || Date.parse(request.resolvedAt!) >= Date.parse(latestFinal.resolvedAt!))) {
         latestFinal = request;
@@ -146,7 +151,7 @@ export class AccountRequests {
     const key = accountRequesterKey(request.requester);
     const now = this.now();
     const conflict = Object.values(this.options.state.accountRequests).some((other) =>
-      other.id !== request.id && isOpenAccountRequest(other) && !isExpiredAccountRequest(other, now) &&
+      other.id !== request.id && isOpenAccountRequest(other) && !this.isExpired(other, now) &&
       accountRequesterKey(other.requester) === key,
     );
     if (conflict) throw new Error(`Conflicting open account requests for ${request.id}; ask an operator to resolve them`);
@@ -165,7 +170,7 @@ export class AccountRequests {
       const now = this.now();
       const accountRequests = { ...state.accountRequests, [request.id]: request };
       for (const [id, entry] of Object.entries(accountRequests)) {
-        if (isExpiredAccountRequest(entry, now)) delete accountRequests[id];
+        if (this.isExpired(entry, now)) delete accountRequests[id];
       }
       // Stage the replacement so a failed save leaves the prior map visible.
       await store.save({ ...state, accountRequests });

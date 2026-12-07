@@ -1,4 +1,5 @@
 import { resolveProvisionedUserDefaults, type ProvisionedUserDefaults } from './provision-defaults.js';
+import type { CollectiveLike } from './directory.js';
 import type { ConversationType } from './state.js';
 
 export interface AccountRequester {
@@ -46,9 +47,16 @@ export function isOpenAccountRequest(request: AccountRequest): boolean {
     request.status === 'created' || request.status === 'blocked';
 }
 
-export function isExpiredAccountRequest(request: AccountRequest, now: number): boolean {
+export function isReviewableAccountRequest(request: AccountRequest): boolean {
+  return isOpenAccountRequest(request) && request.status !== 'blocked';
+}
+
+export function isExpiredAccountRequest(
+  request: AccountRequest, now: number, collective: Pick<CollectiveLike, 'get'>,
+): boolean {
   if (isOpenAccountRequest(request) && request.status !== 'pending') return false;
-  return now - Date.parse(request.resolvedAt ?? request.createdAt) >= retentionMs;
+  return now - Date.parse(request.resolvedAt ?? request.createdAt) >= retentionMs &&
+    !(request.status === 'already-paired' && request.creation && collective.get(request.creation.id));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

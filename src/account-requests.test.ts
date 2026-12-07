@@ -112,7 +112,7 @@ describe('AccountRequests', () => {
     const request = await service.submit(requester, { name: 'Taylor' });
     const send = vi.fn(async () => delivery);
     const decision = service.decide(request.id, 'reviewer', { action: 'decline' });
-    await expect(service.deliverReview(request.id, send)).rejects.toThrow(/pending/i);
+    await expect(service.deliverReview(request.id, send)).rejects.toThrow(/no longer reviewable/i);
     await decision;
     const next = await service.submit(requester, { name: 'Taylor' });
     advance(week);
@@ -559,8 +559,8 @@ describe('AccountRequests', () => {
     }
   });
 
-  it('records another owner appearing during pairing and logs the partial target', async () => {
-    const { service, participants, pair, collective } = fixture();
+  it('retains the partial target after a competing link until the orphan is removed', async () => {
+    const { service, participants, pair, collective, snapshots, restart, advance } = fixture();
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const request = await service.submit(requester, { name: 'Taylor' });
@@ -574,7 +574,22 @@ describe('AccountRequests', () => {
         request: { status: 'already-paired' }, changed: true,
       });
       expect(collective.findByIdentity('teams', 'aad')).toEqual(owner);
-      expect(warn).toHaveBeenCalledWith(expect.stringContaining(`teams-request-${request.id}`));
+      const targetId = `teams-request-${request.id}`;
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining(targetId));
+      participants.get(targetId)!.status = 'retired';
+
+      advance(week + 1);
+      const recovered = restart();
+      await recovered.submit({ ...requester, externalId: 'other' }, { name: 'Other' });
+      expect(snapshots.at(-1)!.accountRequests[request.id]).toMatchObject({
+        status: 'already-paired', creation: { id: targetId },
+      });
+      expect(recovered.lookup(requester)?.id).toBe(request.id);
+      expect(participants.delete(targetId)).toBe(true);
+      await recovered.submit({ ...requester, externalId: 'next' }, { name: 'Next' });
+      expect(snapshots.at(-1)!.accountRequests[request.id]).toBeUndefined();
+      expect(recovered.lookup(requester)).toBeUndefined();
+      expect(collective.findByIdentity('teams', 'aad')).toEqual(owner);
     } finally {
       warn.mockRestore();
     }

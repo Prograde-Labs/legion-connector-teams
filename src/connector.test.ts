@@ -3,9 +3,13 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import type { Activity } from '@microsoft/teams.api';
+import type { App } from '@microsoft/teams.apps';
+import type { IAdaptiveCard, IExecuteAction } from '@microsoft/teams.cards';
 import { TeamsConnector } from './connector.js';
 import type { CollectiveLike, ConnectorRuntimeDeps, Tool } from '@legion-collective/core';
-import type { TeamsAppLike, TeamsAppFactory } from './bot-pool.js';
+import { defaultAppFactory, type TeamsAppLike, type TeamsAppFactory } from './bot-pool.js';
+import { accountRequestCard, accountRequestStatusCard, accountReviewCard } from './account-request-cards.js';
 import type { AccountRequest, AccountReviewDelivery, AccountRequester } from './account-request-state.js';
 import type { TeamsConnectorOptions } from './options.js';
 import { StateStore } from './state.js';
@@ -137,7 +141,8 @@ function reviewActivity(
 
 const approveData = (extra: Record<string, unknown> = {}) => ({
   requestId: accountRequestId,
-  action: 'approve',
+  action: 'account-review',
+  decision: 'approve',
   name: 'Taylor',
   groups: '[]',
   contacts: '[]',
@@ -147,11 +152,11 @@ const approveData = (extra: Record<string, unknown> = {}) => ({
   ...extra,
 });
 
-const declineData = { requestId: accountRequestId, action: 'decline', reason: 'No budget' };
+const declineData = { requestId: accountRequestId, action: 'account-review', decision: 'decline', reason: 'No budget' };
 
 async function accountSetup(options: Partial<TeamsConnectorOptions> = {}) {
   const s = setup();
-  s.participants.push(reviewer);
+  s.participants.push(structuredClone(reviewer));
   const factory = vi.fn<TeamsAppFactory>(() => s.app);
   const dir = await mkdtemp(join(tmpdir(), 'teams-account-'));
   const connector = new TeamsConnector({
@@ -197,12 +202,52 @@ async function accountSetup(options: Partial<TeamsConnectorOptions> = {}) {
     return { result: { status: 'success' }, conversationId: '' };
   });
   await connector.start({ callTool } as never);
-  const [entry, handlers] = factory.mock.calls[0];
+  const [entry, handlers, transport] = factory.mock.calls[0];
   return {
-    ...s, connector, entry, handlers, callTool, toolCalls, failures,
+    ...s, connector, dir, entry, handlers, transport, callTool, toolCalls, failures,
     denyReview(value: boolean) { denyReview = value; },
     state: connector['state']!,
   };
+}
+
+function attachedCard(activity: unknown): IAdaptiveCard {
+  return (activity as { attachments: Array<{ content: IAdaptiveCard }> }).attachments[0].content;
+}
+
+function executeButton(card: IAdaptiveCard, title: string): IExecuteAction {
+  const action = card.actions?.find((action) => action.title === title);
+  if (action?.type !== 'Action.Execute') throw new Error(`Missing Execute button: ${title}`);
+  return action;
+}
+
+function requesterActivity(data: Record<string, unknown> = {}, conversationId = requester.conversationId) {
+  return {
+    from: { aadObjectId: requester.externalId, name: 'Taylor' },
+    channelData: { tenant: { id: requester.tenantId } },
+    conversation: { id: conversationId, conversationType: 'personal' },
+    replyToId: 'request-card',
+    value: { action: { data } },
+  };
+}
+
+async function dispatchCard(
+  s: Awaited<ReturnType<typeof accountSetup>>,
+  origin: ReturnType<typeof requesterActivity> | ReturnType<typeof reviewActivity>,
+  button: IExecuteAction,
+  inputs: Record<string, string> = {},
+) {
+  // Register the real BotPool callbacks on an SDK App without starting its transport.
+  const app = defaultAppFactory(s.entry, s.handlers, s.transport) as unknown as App;
+  const activity = {
+    ...origin,
+    type: 'invoke', name: 'adaptiveCard/action', id: 'invoke-1', channelId: 'msteams',
+    serviceUrl: 'https://smba.trafficmanager.net/teams/',
+    from: { id: '29:sender', ...origin.from },
+    recipient: { id: '28:app', name: 'Assistant' },
+    value: { action: { type: button.type, verb: button.verb, data: Object.assign({}, button.data, inputs) }, trigger: 'manual' },
+  } as Activity;
+  const callbacks = app['router'].select(activity);
+  return Promise.all(callbacks.map((callback) => callback({ activity, send: vi.fn() } as never)));
 }
 
 describe('TeamsConnector', () => {
@@ -1657,6 +1702,39 @@ describe('TeamsConnector', () => {
 });
 
 describe('TeamsConnector account requests', () => {
+  it.each(['Approve', 'Decline'] as const)('dispatches the nested %s confirmation through the SDK router', async (title) => {
+    const s = await accountSetup();
+    try {
+      const request = accountRequest(personalDelivery);
+      s.state.accountRequests[request.id] = request;
+      const form = accountReviewCard(request, {}).actions?.find((action) => action.title === title);
+      if (form?.type !== 'Action.ShowCard' || !form.card) throw new Error(`Missing ${title} form`);
+      const inputs: Record<string, string> = title === 'Approve'
+        ? { name: 'Edited Taylor', groups: '["staff"]', contacts: '[]', contactGroups: '["helpdesk"]',
+          tools: '{}', workspaceRoot: 'teams' }
+        : { reason: 'Duplicate request' };
+      const inputIds = form.card.body?.filter((element) => element.type === 'Input.Text').map(({ id }) => id);
+      expect(inputIds).toEqual(expect.arrayContaining(Object.keys(inputs)));
+      const responses = await dispatchCard(s, reviewActivity(personalDelivery, {}), executeButton(form.card, 'Confirm'), inputs);
+
+      expect(responses).toEqual([expect.objectContaining({ body: expect.objectContaining({ value: 'Reviewing account request…' }) })]);
+      const action = title === 'Approve' ? 'approve' : 'decline';
+      await vi.waitFor(() => expect(s.sent).toHaveLength(1));
+      expect(s.toolCalls[0]).toEqual({ participant: 'reviewer', tool: 'teams__review_account_request',
+        args: { requestId: request.id, action } });
+      if (title === 'Approve') {
+        expect(s.state.accountRequests[request.id].status).toBe('approved');
+        expect(s.toolCalls.find((call) => call.tool === 'create_user')?.args).toEqual({
+          id: `teams-request-${request.id}`, name: 'Edited Taylor', groups: ['staff'], contacts: [],
+          contactGroups: ['helpdesk'], tools: {}, workspaceRoot: 'teams',
+        });
+      } else {
+        expect(s.state.accountRequests[request.id]).toMatchObject({ status: 'declined', declineReason: 'Duplicate request' });
+        expect(s.toolCalls).toHaveLength(1);
+      }
+    } finally { await s.connector.stop(); }
+  });
+
   it.each(['approve', 'decline'] as const)(
     'sends %s through the review tool and leaves the request pending when AuthEngine denies it',
     async (action) => {
@@ -1783,11 +1861,79 @@ describe('TeamsConnector account requests', () => {
       expect(card).toContain('Retry pairing');
       expect(card).not.toContain('denied by policy');
       expect(card).not.toContain('Input.Text');
+
+      s.failures.pair = undefined;
+      const button = executeButton(attachedCard(s.updates.at(-1)!.activity), 'Retry pairing');
+      const responses = await dispatchCard(s, reviewActivity(personalDelivery, {}), button);
+      expect(JSON.stringify(responses)).toContain('Retrying account pairing');
+      await vi.waitFor(() => expect(s.sent).toHaveLength(1));
+      expect(s.state.accountRequests[accountRequestId].status).toBe('approved');
+      expect(s.toolCalls.filter((call) => call.tool === 'create_user')).toHaveLength(1);
     } finally {
       log.mockRestore();
       await s.connector.stop();
     }
   });
+
+  it.each(['unpaired', 'retired'] as const)('rejects a reviewer %s while the decision waits behind a card update', async (change) => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const updating = deferred<void>();
+    const release = deferred<void>();
+    try {
+      const request = accountRequest(personalDelivery);
+      s.state.accountRequests[accountRequestId] = request;
+      s.app.api.conversations.updateActivity = async () => {
+        updating.resolve();
+        await release.promise;
+      };
+      s.denyReview(true);
+      await s.handlers.onAccountReview(s.entry, { activity: reviewActivity(personalDelivery, approveData(), 'aad-1') } as never);
+      await updating.promise;
+      s.denyReview(false);
+      const queued = await s.handlers.onAccountReview(s.entry, { activity: reviewActivity(personalDelivery, approveData()) } as never);
+      expect(queued).toHaveProperty('body.value', 'Reviewing account request…');
+      const actor = s.participants.find(({ id }) => id === reviewer.id)!;
+      if (change === 'unpaired') actor.identities = [];
+      else actor.status = 'retired';
+      release.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(s.toolCalls.map(({ participant, tool }) => [participant, tool])).toEqual([
+        ['alice', 'teams__review_account_request'],
+      ]);
+      expect(s.state.accountRequests[accountRequestId]).toEqual(request);
+    } finally {
+      release.resolve();
+      // If the regression executes, let its background update drain before closing the test.
+      if (s.callTool.mock.calls.length > 1) await vi.waitFor(() => expect(s.sent).toHaveLength(1));
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it.each(['groups', 'contacts', 'contactGroups', 'tools', 'workspaceRoot'] as const)(
+    'rejects oversized UTF-8 review data in %s before calling any tool', async (field) => {
+      const s = await accountSetup({ maxCardBytes: 1024 });
+      try {
+        const request = accountRequest(personalDelivery);
+        s.state.accountRequests[request.id] = request;
+        const wide = '界'.repeat(400);
+        const value = field === 'workspaceRoot' ? wide
+          : JSON.stringify(field === 'tools' ? { [wide]: 'auto' } : [wide]);
+        const data = approveData({ [field]: value });
+        expect(JSON.stringify(data).length).toBeLessThan(1024);
+        const response = await s.handlers.onAccountReview(s.entry, { activity: reviewActivity(personalDelivery, data) } as never);
+
+        expect(response).toHaveProperty('body.value', 'Check the review fields and try again.');
+        expect(s.callTool).not.toHaveBeenCalled();
+        expect(s.state.accountRequests[request.id]).toEqual(request);
+      } finally {
+        if (s.callTool.mock.calls.length > 0) await vi.waitFor(() => expect(s.sent).toHaveLength(1));
+        await s.connector.stop();
+      }
+    },
+  );
 
   it('constructs a retry decision from the saved creation without parsing card inputs', async () => {
     const s = await accountSetup();
@@ -1808,7 +1954,7 @@ describe('TeamsConnector account requests', () => {
       await s.handlers.onAccountReview(s.entry, {
         send: vi.fn(),
         activity: reviewActivity(personalDelivery, {
-          requestId: accountRequestId, action: 'approve', tools: '{invalid',
+          requestId: accountRequestId, action: 'account-review', decision: 'approve', tools: '{invalid',
         }),
       } as never);
 
@@ -1848,7 +1994,7 @@ describe('TeamsConnector account requests', () => {
         await s.handlers.onAccountReview(s.entry, {
           send: vi.fn(),
           activity: reviewActivity(personalDelivery, {
-            requestId: accountRequestId, action: 'approve',
+            requestId: accountRequestId, action: 'account-review', decision: 'approve',
           }),
         } as never);
 
@@ -1858,7 +2004,7 @@ describe('TeamsConnector account requests', () => {
         expect(card).toContain('Account creation in progress');
         expect(card).toContain('Retry pairing');
         expect(card).toContain(`"requestId":"${accountRequestId}"`);
-        expect(card).toContain('"action":"approve"');
+        expect(card).toContain('"decision":"approve"');
         expect(card).not.toContain('Input.Text');
         expect(log).toHaveBeenCalledWith(
           expect.stringContaining('review failed'), expect.stringMatching(/operator/i),
@@ -1896,7 +2042,7 @@ describe('TeamsConnector account requests', () => {
       await s.handlers.onAccountReview(s.entry, {
         send: vi.fn(),
         activity: reviewActivity(personalDelivery, {
-          requestId: accountRequestId, action: 'approve',
+          requestId: accountRequestId, action: 'account-review', decision: 'approve',
         }),
       } as never);
       await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
@@ -1912,7 +2058,7 @@ describe('TeamsConnector account requests', () => {
       await s.handlers.onAccountReview(s.entry, {
         send: vi.fn(),
         activity: reviewActivity(personalDelivery, {
-          requestId: accountRequestId, action: 'approve',
+          requestId: accountRequestId, action: 'account-review', decision: 'approve',
         }),
       } as never);
 
@@ -2071,7 +2217,7 @@ describe('TeamsConnector account requests', () => {
         await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
         const fallback = JSON.stringify(s.sent.at(-1)!.activity);
         expect(fallback).toContain('Account created; Teams pairing pending');
-        expect(fallback).toContain('Retry pairing');
+        expect(fallback).not.toContain('Action.Execute');
         expect(fallback).not.toContain('pair denied');
         expect(fallback).not.toContain('Input.Text');
         const target = delivery.conversationType === 'channel'
@@ -2091,19 +2237,11 @@ describe('TeamsConnector account requests', () => {
   it('acks a submission, persists the request, then delivers and records the review', async () => {
     const s = await accountSetup();
     try {
-      const response = await s.handlers.onAccountRequest(s.entry, {
-        send: vi.fn(),
-        activity: {
-          from: { aadObjectId: 'aad-requester', name: 'Taylor' },
-          channelData: { tenant: { id: 't' } },
-          conversation: { id: 'request-dm', conversationType: 'personal' },
-          replyToId: 'request-card',
-          value: { action: { data: { name: 'Taylor', note: 'New starter' } } },
-        },
-      } as never);
+      const button = executeButton(accountRequestCard('Taylor', 'ABCD1234'), 'Submit request');
+      const responses = await dispatchCard(s, requesterActivity(), button, { name: 'Taylor', note: 'New starter' });
 
-      expect(JSON.stringify(response.body)).toContain('Submitting your account request');
-      expect(JSON.stringify(response.body)).not.toContain('pending review');
+      expect(JSON.stringify(responses)).toContain('Submitting your account request');
+      expect(JSON.stringify(responses)).not.toContain('pending review');
       // The Team API is not touched until after the invoke has been acknowledged.
       expect(s.sent).toHaveLength(0);
       await vi.waitFor(() => {
@@ -2154,20 +2292,113 @@ describe('TeamsConnector account requests', () => {
     const s = await accountSetup();
     try {
       s.state.accountRequests[accountRequestId] = accountRequest(undefined);
-      const response = await s.handlers.onAccountRequestRetry(s.entry, {
-        send: vi.fn(),
-        activity: {
-          from: { aadObjectId: 'aad-requester', name: 'Taylor' },
-          channelData: { tenant: { id: 't' } },
-          conversation: { id: 'request-dm', conversationType: 'personal' },
-          replyToId: 'request-card',
-          value: { action: { data: {} } },
-        },
-      } as never);
+      const button = executeButton(accountRequestStatusCard('Could not deliver.', true), 'Retry delivery');
+      const responses = await dispatchCard(s, requesterActivity(), button);
 
-      expect(JSON.stringify(response.body)).toContain('Retrying account request delivery');
+      expect(JSON.stringify(responses)).toContain('Retrying account request delivery');
       await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].reviewDelivery).toBeDefined());
       expect(s.state.accountRequests[accountRequestId].requester).toEqual(requester);
+    } finally { await s.connector.stop(); }
+  });
+
+  it.each(['reserved', 'creating', 'created'] as const)(
+    'resends a %s review via the original DM after an invalid receipt is dropped on reload', async (status) => {
+      const s = await accountSetup();
+      try {
+        const creation = { id: `teams-request-${accountRequestId}`, name: 'Saved Taylor', settings: { groups: ['staff'] } };
+        s.state.accountRequests[accountRequestId] = accountRequest({ ...personalDelivery, activityId: ' ' }, { status, creation });
+        const store = new StateStore(s.dir);
+        await store.save(s.state);
+        s.state.accountRequests = (await store.load()).accountRequests;
+        expect(s.state.accountRequests[accountRequestId].reviewDelivery).toBeUndefined();
+
+        const otherDm = await s.handlers.onAccountRequestRetry(s.entry, { activity: requesterActivity({}, 'other-dm') } as never);
+        expect(JSON.stringify(otherDm)).not.toContain('Retrying');
+        expect(JSON.stringify(otherDm)).not.toContain('Retry delivery');
+
+        const send = vi.fn(async (_activity: unknown) => ({ id: 'status-card' }));
+        await s.handlers.onMessage(s.entry, { activity: { ...requesterActivity(), text: 'Status?' }, send } as never);
+        const prompt = attachedCard(send.mock.calls[0][0]);
+        expect(JSON.stringify(prompt)).toContain('Retry delivery');
+        const response = await s.handlers.onAccountRequestRetry(s.entry, { activity: requesterActivity() } as never);
+        expect(JSON.stringify(response)).toContain('Retrying account request delivery');
+        await vi.waitFor(() => expect(s.updates).toHaveLength(1));
+
+        expect(s.sent).toHaveLength(1);
+        const card = attachedCard(s.sent[0].activity);
+        const button = executeButton(card, 'Retry pairing');
+        expect(JSON.stringify(card)).not.toContain('Input.Text');
+        const current = s.state.accountRequests[accountRequestId];
+        expect(current).toMatchObject({ status, creation, reviewDelivery: { activityId: 'activity-1' } });
+        const old = await s.handlers.onAccountReview(s.entry, { activity: reviewActivity(personalDelivery, approveData()) } as never);
+        expect(old).toHaveProperty('body.value', 'This review card is no longer valid.');
+        expect(s.callTool).not.toHaveBeenCalled();
+        if (status === 'reserved') {
+          const responses = await dispatchCard(s, reviewActivity(current.reviewDelivery!, {}), button);
+          expect(JSON.stringify(responses)).toContain('Retrying account pairing');
+          await vi.waitFor(() => expect(s.sent).toHaveLength(2));
+          expect(s.state.accountRequests[accountRequestId].status).toBe('approved');
+          expect(s.toolCalls.find((call) => call.tool === 'create_user')?.args).toEqual({
+            id: creation.id, name: creation.name, ...creation.settings,
+          });
+        }
+      } finally { await s.connector.stop(); }
+    },
+  );
+
+  it('keeps a requester follow-up read-only if the delivery and requester card update both fail', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(undefined);
+      const send = s.app.send.bind(s.app);
+      s.app.send = vi.fn(send).mockRejectedValueOnce(new Error('cannot post review card'));
+      s.app.api.conversations.updateActivity = async () => { throw new Error('cannot update requester card'); };
+      await s.handlers.onAccountRequestRetry(s.entry, { activity: requesterActivity() } as never);
+      await vi.waitFor(() => expect(s.sent).toHaveLength(1));
+      expect(attachedCard(s.sent[0].activity).actions ?? []).toEqual([]);
+      expect(s.state.accountRequests[accountRequestId].reviewDelivery).toBeUndefined();
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it('offers in-place Retry pairing when a review leaves the saved reservation intact', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery, {
+        status: 'reserved', creation: { id: `teams-request-${accountRequestId}`, name: 'Saved Taylor', settings: {} },
+      });
+      s.denyReview(true);
+      const context = { activity: reviewActivity(personalDelivery, approveData()) } as never;
+      await s.handlers.onAccountReview(s.entry, context);
+      await vi.waitFor(() => expect(s.updates).toHaveLength(1));
+
+      const card = attachedCard(s.updates[0].activity);
+      expect(card.actions).toEqual([expect.objectContaining({ title: 'Retry pairing' })]);
+      expect(JSON.stringify(card)).not.toContain('Input.Text');
+      expect(s.state.accountRequests[accountRequestId].status).toBe('reserved');
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it.each(['blocked', 'declined'] as const)('does not resend a %s review without a receipt', async (status) => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(undefined, {
+        status,
+        ...(status === 'blocked'
+          ? { creation: { id: `teams-request-${accountRequestId}`, name: 'Saved Taylor', settings: {} } }
+          : { resolvedAt: new Date().toISOString() }),
+      });
+      const response = await s.handlers.onAccountRequestRetry(s.entry, { activity: requesterActivity() } as never);
+      expect(JSON.stringify(response)).not.toContain('Retry');
+      expect(s.sent).toHaveLength(0);
+      expect(s.callTool).not.toHaveBeenCalled();
     } finally { await s.connector.stop(); }
   });
 
