@@ -306,6 +306,89 @@ describe('handleInbound', () => {
     expect(Object.keys(s.state.pendingPairs)).toHaveLength(1);
   });
 
+  it('renders the account request card for an eligible pairing DM', async () => {
+    const s = setup();
+    const send = captureReply();
+    const prompt = vi.fn((_requester, _name, code: string) => ({
+      type: 'AdaptiveCard' as const, version: '1.4' as const,
+      body: [{ type: 'TextBlock', text: `Request a Legion account (${code})` }],
+    }) as never);
+    await handleInbound(
+      { ...inboundDeps(s), accountRequestPrompt: prompt },
+      { activity: activity('hello', 'aad-9'), send },
+    );
+
+    const [code, pending] = Object.entries(s.state.pendingPairs)[0];
+    expect(pending).toMatchObject({ appId: 'app', connector: 'teams', externalId: 'aad-9' });
+    expect(prompt).toHaveBeenCalledWith(
+      { appId: 'app', tenantId: 't', externalId: 'aad-9', conversationId: 'conv-1' },
+      'Alice',
+      code,
+    );
+    expect(send).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      attachments: [expect.objectContaining({
+        contentType: 'application/vnd.microsoft.card.adaptive',
+        content: expect.objectContaining({
+          body: [expect.objectContaining({ text: `Request a Legion account (${code})` })],
+        }),
+      })],
+      ...label,
+    }));
+  });
+
+  it('keeps the code-only pairing text when no request prompt is configured', async () => {
+    const s = setup();
+    const send = captureReply();
+    const prompt = vi.fn();
+    await handleInbound(
+      { ...inboundDeps(s), accountRequestPrompt: undefined },
+      { activity: activity('hello', 'aad-9'), send },
+    );
+    expect(prompt).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: expect.stringMatching(/Not registered.*\/pair [2-9A-HJ-NP-Z]{6}/),
+      ...label,
+    }));
+  });
+
+  it('falls back to the code-only text when the request card cannot be sent', async () => {
+    const s = setup();
+    const send = vi.fn()
+      .mockRejectedValueOnce(new Error('card send failed'))
+      .mockResolvedValue(undefined);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const prompt = vi.fn(() => ({ type: 'AdaptiveCard', version: '1.4', body: [] }) as never);
+    try {
+      await handleInbound(
+        { ...inboundDeps(s), accountRequestPrompt: prompt },
+        { activity: activity('hello', 'aad-9'), send },
+      );
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenLastCalledWith(expect.objectContaining({
+        text: expect.stringMatching(/Not registered.*\/pair [2-9A-HJ-NP-Z]{6}/),
+        ...label,
+      }));
+    } finally { log.mockRestore(); }
+  });
+
+  it.each([
+    ['a resolved DM', [alice], activity('hello')],
+    ['group onboarding', [alice], groupActivity('hello')],
+    ['channel onboarding', [alice], channelActivity('hello')],
+    ['auto-provision', [alice], activity('hello', 'aad-7')],
+  ] as const)('does not invoke the request prompt for %s', async (_name, participants, message) => {
+    const s = setup(participants as unknown as Array<Record<string, unknown>>);
+    const send = captureReply();
+    const prompt = vi.fn();
+    const options = _name === 'auto-provision' ? { unknownUserPolicy: 'auto-provision' } : {};
+    await handleInbound(
+      { ...inboundDeps(s, options), accountRequestPrompt: prompt },
+      { activity: message, send },
+    );
+    expect(prompt).not.toHaveBeenCalled();
+  });
+
   it('handles /new without calling communicate', async () => {
     const s = setup([
       { id: 'alice', name: 'Alice', type: 'user', tools: {}, status: 'active',

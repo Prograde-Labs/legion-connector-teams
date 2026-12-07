@@ -35,6 +35,9 @@ export interface AppHandlers {
   onApproval: (entry: BotEntry, ctx: never, decision: 'approve' | 'reject') => Promise<CardInvokeResponse>;
   onToolAction: (entry: BotEntry, ctx: never) => Promise<CardInvokeResponse>;
   onConversationAction: (entry: BotEntry, ctx: never) => Promise<CardInvokeResponse>;
+  onAccountRequest: (entry: BotEntry, ctx: never) => Promise<CardInvokeResponse>;
+  onAccountRequestRetry: (entry: BotEntry, ctx: never) => Promise<CardInvokeResponse>;
+  onAccountReview: (entry: BotEntry, ctx: never) => Promise<CardInvokeResponse>;
 }
 
 export interface CardInvokeResponse {
@@ -120,6 +123,9 @@ export function defaultAppFactory(
   app.on('card.action.reject', (ctx) => handlers.onApproval(entry, ctx as never, 'reject'));
   app.on('card.action.tool', (ctx) => handlers.onToolAction(entry, ctx as never));
   app.on('card.action.switch', (ctx) => handlers.onConversationAction(entry, ctx as never));
+  app.on('card.action.account-request', (ctx) => handlers.onAccountRequest(entry, ctx as never));
+  app.on('card.action.account-request-retry', (ctx) => handlers.onAccountRequestRetry(entry, ctx as never));
+  app.on('card.action.account-review', (ctx) => handlers.onAccountReview(entry, ctx as never));
 
   return app as unknown as TeamsAppLike;
 }

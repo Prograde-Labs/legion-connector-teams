@@ -4,8 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { TeamsConnector } from './connector.js';
-import type { CollectiveLike, ConnectorRuntimeDeps } from '@legion-collective/core';
+import type { CollectiveLike, ConnectorRuntimeDeps, Tool } from '@legion-collective/core';
 import type { TeamsAppLike, TeamsAppFactory } from './bot-pool.js';
+import type { AccountRequest, AccountReviewDelivery, AccountRequester } from './account-request-state.js';
+import type { TeamsConnectorOptions } from './options.js';
 import { StateStore } from './state.js';
 
 function deferred<T>() {
@@ -63,6 +65,144 @@ function setup() {
     },
   };
   return { app, sent, updates, deps, participants };
+}
+
+const reviewer = {
+  id: 'reviewer', name: 'Reviewer', type: 'user', tools: {}, status: 'active',
+  identities: [{ connector: 'teams', externalId: 'aad-reviewer' }],
+};
+
+const accountRequestId = 'request-1';
+const requester: AccountRequester = {
+  appId: 'app', tenantId: 't', externalId: 'aad-requester', conversationId: 'request-dm',
+};
+const personalDelivery: AccountReviewDelivery = {
+  appId: 'app', tenantId: 't', conversationType: 'personal',
+  conversationId: 'review-dm', activityId: 'card-1',
+};
+const groupDelivery: AccountReviewDelivery = {
+  appId: 'app', tenantId: 't', conversationType: 'groupChat',
+  conversationId: '19:g@thread.v2', activityId: 'card-1',
+};
+const reviewChannelId = '19:channel@thread.tacv2';
+const channelDelivery: AccountReviewDelivery = {
+  appId: 'app', tenantId: 't', conversationType: 'channel', conversationId: reviewChannelId,
+  channelId: reviewChannelId, activityId: 'card-1',
+  threadId: `${reviewChannelId};messageid=card-1`,
+};
+
+function accountRequest(
+  delivery: AccountReviewDelivery | undefined,
+  overrides: Partial<AccountRequest> = {},
+): AccountRequest {
+  return {
+    id: accountRequestId,
+    requester: { ...requester },
+    name: 'Taylor',
+    note: 'New starter',
+    createdAt: new Date().toISOString(),
+    status: 'pending',
+    ...(delivery === undefined ? {} : { reviewDelivery: delivery }),
+    ...overrides,
+  };
+}
+
+function reviewActivity(
+  delivery: AccountReviewDelivery,
+  data: Record<string, unknown>,
+  aad = 'aad-reviewer',
+) {
+  if (delivery.conversationType === 'channel') {
+    return {
+      from: { aadObjectId: aad, name: 'Reviewer' },
+      channelData: {
+        tenant: { id: 't' },
+        channel: { id: reviewChannelId, name: 'General', type: 'standard' },
+        team: { id: 'team-1', name: 'Engineering' },
+        replyChain: { id: delivery.activityId },
+      },
+      conversation: { id: reviewChannelId, conversationType: 'channel' },
+      replyToId: delivery.activityId,
+      value: { action: { data } },
+    };
+  }
+  return {
+    from: { aadObjectId: aad, name: 'Reviewer' },
+    channelData: { tenant: { id: 't' } },
+    conversation: { id: delivery.conversationId, conversationType: delivery.conversationType },
+    replyToId: delivery.activityId,
+    value: { action: { data } },
+  };
+}
+
+const approveData = (extra: Record<string, unknown> = {}) => ({
+  requestId: accountRequestId,
+  action: 'approve',
+  name: 'Taylor',
+  groups: '[]',
+  contacts: '[]',
+  contactGroups: '[]',
+  workspaceRoot: 'teams',
+  tools: '{}',
+  ...extra,
+});
+
+const declineData = { requestId: accountRequestId, action: 'decline', reason: 'No budget' };
+
+async function accountSetup(options: Partial<TeamsConnectorOptions> = {}) {
+  const s = setup();
+  s.participants.push(reviewer);
+  const factory = vi.fn<TeamsAppFactory>(() => s.app);
+  const dir = await mkdtemp(join(tmpdir(), 'teams-account-'));
+  const connector = new TeamsConnector({
+    stateDir: dir,
+    transport: 'socket',
+    accountRequests: { reviewDestinationParticipantId: 'reviewer' },
+    ...options,
+  }, s.deps, factory);
+  const toolCalls: Array<{ participant: string; tool: string; args: unknown }> = [];
+  const failures = { create: undefined as string | undefined, pair: undefined as string | undefined };
+  let denyReview = false;
+  const callTool = vi.fn(async (
+    participant: string, tool: string, args: unknown, _opts?: unknown,
+  ) => {
+    toolCalls.push({ participant, tool, args });
+    if (tool === 'teams__review_account_request') {
+      if (denyReview) return { result: { status: 'error', error: 'hidden' }, conversationId: '' };
+      const registered = connector.tools().find((candidate) => candidate.name === tool) as Tool;
+      const result = await registered.execute(
+        args, { participant: { id: participant } } as never,
+      );
+      return { result, conversationId: '' };
+    }
+    if (tool === 'create_user') {
+      if (failures.create) {
+        return { result: { status: 'error', error: failures.create }, conversationId: '' };
+      }
+      const input = args as { id: string; name: string };
+      s.participants.push({
+        id: input.id, name: input.name, type: 'user', tools: {}, status: 'active', identities: [],
+      });
+      return { result: { status: 'success' }, conversationId: '' };
+    }
+    if (tool === 'pair') {
+      if (failures.pair) {
+        return { result: { status: 'error', error: failures.pair }, conversationId: '' };
+      }
+      const input = args as { participantId: string; externalId: string };
+      const target = s.participants.find((candidate) => candidate.id === input.participantId);
+      if (target) target.identities = [{ connector: 'teams', externalId: input.externalId }];
+      return { result: { status: 'success' }, conversationId: '' };
+    }
+    return { result: { status: 'success' }, conversationId: '' };
+  });
+  await connector.start({ callTool } as never);
+  const [entry, handlers] = factory.mock.calls[0];
+  return {
+    ...s, connector, entry, handlers, callTool, toolCalls, failures,
+    denyReview(value: boolean) { denyReview = value; },
+    state: connector['state']!,
+  };
 }
 
 describe('TeamsConnector', () => {
@@ -1514,6 +1654,435 @@ describe('TeamsConnector', () => {
     }
   });
 
+});
+
+describe('TeamsConnector account requests', () => {
+  it.each(['approve', 'decline'] as const)(
+    'sends %s through the review tool and leaves the request pending when AuthEngine denies it',
+    async (action) => {
+      const s = await accountSetup();
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+        s.denyReview(true);
+        const response = await s.handlers.onAccountReview(s.entry, {
+          send: vi.fn(),
+          activity: reviewActivity(personalDelivery, action === 'approve' ? approveData() : declineData),
+        } as never);
+
+        expect(JSON.stringify(response.body)).toContain('Reviewing account request');
+        await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+        expect(s.callTool).toHaveBeenCalledWith(
+          'reviewer', 'teams__review_account_request',
+          expect.objectContaining({ requestId: accountRequestId, action }), { conversationId: '' },
+        );
+        expect(s.callTool.mock.calls.map((call) => call[1])).not.toContain('create_user');
+        expect(s.callTool.mock.calls.map((call) => call[1])).not.toContain('pair');
+        expect(s.state.accountRequests[accountRequestId].status).toBe('pending');
+        expect(JSON.stringify(s.updates.at(-1)!.activity)).toContain('Account request pending review');
+      } finally {
+        log.mockRestore();
+        await s.connector.stop();
+      }
+    },
+  );
+
+  it('has no connector reviewer allowlist; AuthEngine authorizes any paired user', async () => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(),
+        activity: reviewActivity(personalDelivery, approveData(), 'aad-1'),
+      } as never);
+
+      await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].status).toBe('approved'));
+      await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
+      expect(s.callTool).toHaveBeenCalledWith(
+        'alice', 'teams__review_account_request',
+        expect.objectContaining({ requestId: accountRequestId, action: 'approve' }), { conversationId: '' },
+      );
+      expect(s.toolCalls.filter((call) => call.tool === 'create_user')).toEqual([
+        expect.objectContaining({ participant: 'alice' }),
+      ]);
+      expect(s.toolCalls.filter((call) => call.tool === 'pair')).toEqual([
+        expect.objectContaining({ participant: 'alice' }),
+      ]);
+    } finally { await s.connector.stop(); }
+  });
+
+  it.each([
+    ['personal', 'reviewer', personalDelivery],
+    ['group', 'team-eng', groupDelivery],
+    ['channel', 'team-general', channelDelivery],
+  ] as const)('lets an authorized reviewer decide in a %s destination', async (_type, destination, delivery) => {
+    const s = await accountSetup({ accountRequests: { reviewDestinationParticipantId: destination } });
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(delivery);
+      const response = await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(delivery, approveData()),
+      } as never);
+
+      expect(JSON.stringify(response.body)).toContain('Reviewing account request');
+      await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].status).toBe('approved'));
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
+      const update = s.updates.at(-1)!;
+      expect(update).toMatchObject({ conversationId: delivery.conversationId, activityId: 'card-1' });
+      expect(JSON.stringify(update.activity)).toContain('Account request approved');
+      expect((update.activity as { attachments?: Array<{ content?: { actions?: unknown[] } }> })
+        .attachments?.[0]?.content?.actions ?? []).toHaveLength(0);
+    } finally { await s.connector.stop(); }
+  });
+
+  it('keeps a pending request actionable when create_user is denied', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      s.failures.create = 'requires_approval';
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(personalDelivery, approveData()),
+      } as never);
+
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      expect(s.state.accountRequests[accountRequestId].status).toBe('pending');
+      const card = JSON.stringify(s.updates.at(-1)!.activity);
+      expect(card).toContain('Account request pending review');
+      expect(card).toContain('"title":"Approve"');
+      expect(card).not.toContain('requires_approval');
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it('offers a retry-pairing action after the account was created but pairing was denied', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      s.failures.pair = 'denied by policy for Taylor';
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(personalDelivery, approveData()),
+      } as never);
+
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      const request = s.state.accountRequests[accountRequestId];
+      expect(request.status).toBe('created');
+      const card = JSON.stringify(s.updates.at(-1)!.activity);
+      expect(card).toContain('Account created; Teams pairing pending');
+      expect(card).toContain('Retry pairing');
+      expect(card).not.toContain('denied by policy');
+      expect(card).not.toContain('Input.Text');
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it('constructs a retry decision from the saved creation without parsing card inputs', async () => {
+    const s = await accountSetup();
+    try {
+      const creation = {
+        id: `teams-request-${accountRequestId}`,
+        name: 'Saved Taylor',
+        settings: { workspaceRoot: 'teams' },
+      };
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery, {
+        status: 'created',
+        creation,
+        resolvedAt: undefined,
+      });
+      s.participants.push({
+        id: creation.id, name: creation.name, type: 'user', tools: {}, status: 'active', identities: [],
+      });
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(),
+        activity: reviewActivity(personalDelivery, {
+          requestId: accountRequestId, action: 'approve', tools: '{invalid',
+        }),
+      } as never);
+
+      await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].status).toBe('approved'));
+      await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
+      expect(s.state.accountRequests[accountRequestId].creation).toEqual(creation);
+      expect(s.toolCalls.filter((call) => call.tool === 'create_user')).toHaveLength(0);
+      expect(s.toolCalls.filter((call) => call.tool === 'pair')).toHaveLength(1);
+    } finally { await s.connector.stop(); }
+  });
+
+  it('rejects an unpaired or retired actor without calling the review tool', async () => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      const unpaired = await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(),
+        activity: reviewActivity(personalDelivery, approveData(), 'aad-unknown'),
+      } as never);
+      expect(unpaired).toHaveProperty('body.value', 'Not registered.');
+
+      s.participants.push({
+        id: 'retired-reviewer', name: 'Former', type: 'user', tools: {}, status: 'retired',
+        identities: [{ connector: 'teams', externalId: 'aad-retired' }],
+      });
+      const retired = await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(),
+        activity: reviewActivity(personalDelivery, approveData(), 'aad-retired'),
+      } as never);
+      expect(retired).toHaveProperty('body.value', 'Not registered.');
+      expect(s.callTool).not.toHaveBeenCalled();
+      expect(s.state.accountRequests[accountRequestId].status).toBe('pending');
+    } finally { await s.connector.stop(); }
+  });
+
+  it('denies direct generic execution of the review tool without a card invocation', async () => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      const tool = s.connector.tools().find(
+        (candidate) => candidate.name === 'teams__review_account_request',
+      ) as Tool;
+      expect(tool).toBeDefined();
+      const result = await tool.execute(
+        { requestId: accountRequestId, action: 'approve' },
+        { participant: { id: 'reviewer' } } as never,
+      );
+      expect(result).toMatchObject({ status: 'error' });
+      expect(s.state.accountRequests[accountRequestId].status).toBe('pending');
+      expect(s.callTool).not.toHaveBeenCalled();
+    } finally { await s.connector.stop(); }
+  });
+
+  it.each([
+    ['an expired request', accountRequest(personalDelivery, {
+      createdAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
+    }), personalDelivery, 'This account request is no longer available.'],
+    ['a wrong-route card', accountRequest(personalDelivery),
+      { ...personalDelivery, activityId: 'other-card' }, 'This review card is no longer valid.'],
+    ['a card for a closed request', accountRequest(personalDelivery, { status: 'declined', resolvedAt: new Date().toISOString() }),
+      personalDelivery, 'Account request declined'],
+  ] as const)('rejects %s before dispatch', async (_name, request, delivery, expected) => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = request;
+      const response = await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(delivery, approveData()),
+      } as never);
+      expect(JSON.stringify(response.body)).toContain(expected);
+      expect(s.callTool).not.toHaveBeenCalled();
+    } finally { await s.connector.stop(); }
+  });
+
+  it('acks a review click before the deferred core call resolves', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      const pending = deferred<{ result: { status: string; error?: string }; conversationId: string }>();
+      s.callTool.mockImplementationOnce(() => pending.promise);
+      const response = await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(personalDelivery, approveData()),
+      } as never);
+
+      expect(JSON.stringify(response.body)).toContain('Reviewing account request');
+      expect(s.callTool).toHaveBeenCalledOnce();
+      expect(s.updates).toHaveLength(0);
+
+      pending.resolve({ result: { status: 'error', error: 'hidden' }, conversationId: '' });
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      expect(s.state.accountRequests[accountRequestId].status).toBe('pending');
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it('keeps the final decision when the requester DM notification fails and a later retry shows it', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery);
+      s.app.send = vi.fn(async (conversationId: string) => {
+        if (conversationId === 'request-dm') throw new Error('DM unavailable');
+        s.sent.push({ conversationId, activity: undefined });
+        return { id: 'sent-1' };
+      });
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(personalDelivery, approveData()),
+      } as never);
+
+      await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].status).toBe('approved'));
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      await vi.waitFor(() => expect(s.app.send).toHaveBeenCalledWith('request-dm', expect.anything()));
+      const retried = await s.handlers.onAccountRequestRetry(s.entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-requester', name: 'Taylor' },
+          channelData: { tenant: { id: 't' } },
+          conversation: { id: 'request-dm', conversationType: 'personal' },
+          replyToId: 'request-card',
+          value: { action: { data: {} } },
+        },
+      } as never);
+      expect(JSON.stringify(retried.body)).toContain('Account request approved');
+      expect(s.state.accountRequests[accountRequestId].status).toBe('approved');
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
+  it.each([
+    ['group', 'team-eng', groupDelivery],
+    ['channel', 'team-general', channelDelivery],
+  ] as const)(
+    'posts a safe read-only follow-up in a %s destination when the card update fails',
+    async (_type, destination, delivery) => {
+      const s = await accountSetup({ accountRequests: { reviewDestinationParticipantId: destination } });
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        s.state.accountRequests[accountRequestId] = accountRequest(delivery);
+        s.failures.pair = 'pair denied for Taylor';
+        s.app.api.conversations.updateActivity = vi.fn(async () => {
+          throw new Error('card update failed');
+        });
+        await s.handlers.onAccountReview(s.entry, {
+          send: vi.fn(), activity: reviewActivity(delivery, approveData()),
+        } as never);
+
+        await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
+        const fallback = JSON.stringify(s.sent.at(-1)!.activity);
+        expect(fallback).toContain('Account created; Teams pairing pending');
+        expect(fallback).toContain('Retry pairing');
+        expect(fallback).not.toContain('pair denied');
+        expect(fallback).not.toContain('Input.Text');
+        expect(s.sent.at(-1)!.conversationId).toBe(delivery.conversationId);
+      } finally {
+        log.mockRestore();
+        await s.connector.stop();
+      }
+    },
+  );
+
+  it('acks a submission, persists the request, then delivers and records the review', async () => {
+    const s = await accountSetup();
+    try {
+      const response = await s.handlers.onAccountRequest(s.entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-requester', name: 'Taylor' },
+          channelData: { tenant: { id: 't' } },
+          conversation: { id: 'request-dm', conversationType: 'personal' },
+          replyToId: 'request-card',
+          value: { action: { data: { name: 'Taylor', note: 'New starter' } } },
+        },
+      } as never);
+
+      expect(JSON.stringify(response.body)).toContain('Submitting your account request');
+      expect(JSON.stringify(response.body)).not.toContain('pending review');
+      // The Team API is not touched until after the invoke has been acknowledged.
+      expect(s.sent).toHaveLength(0);
+      await vi.waitFor(() => {
+        const request = Object.values(s.state.accountRequests)[0];
+        expect(request?.reviewDelivery).toBeDefined();
+      });
+      const request = Object.values(s.state.accountRequests)[0];
+      expect(request).toMatchObject({
+        name: 'Taylor', note: 'New starter', status: 'pending',
+        requester: { appId: 'app', tenantId: 't', externalId: 'aad-requester', conversationId: 'request-dm' },
+        reviewDelivery: {
+          appId: 'app', tenantId: 't', conversationType: 'personal',
+          conversationId: 'conv-new', activityId: 'activity-1',
+        },
+      });
+      expect(s.sent.some((entry) => entry.conversationId === 'conv-new')).toBe(true);
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      expect(JSON.stringify(s.updates.at(-1)!.activity)).toContain('pending review');
+    } finally { await s.connector.stop(); }
+  });
+
+  it('returns only generic pending status for an existing request from another bot and DM', async () => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(undefined, {
+        requester: { ...requester, appId: 'other-app', conversationId: 'other-dm' },
+      });
+      const response = await s.handlers.onAccountRequest(s.entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-requester', name: 'Taylor' },
+          channelData: { tenant: { id: 't' } },
+          conversation: { id: 'request-dm', conversationType: 'personal' },
+          replyToId: 'request-card',
+          value: { action: { data: { name: 'Taylor' } } },
+        },
+      } as never);
+
+      expect(JSON.stringify(response.body)).toContain('already pending review');
+      expect(Object.keys(s.state.accountRequests)).toEqual([accountRequestId]);
+      expect(s.state.accountRequests[accountRequestId].reviewDelivery).toBeUndefined();
+      expect(s.sent).toHaveLength(0);
+      expect(s.callTool).not.toHaveBeenCalled();
+    } finally { await s.connector.stop(); }
+  });
+
+  it('retries delivery of an undelivered request and records the receipt', async () => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(undefined);
+      const response = await s.handlers.onAccountRequestRetry(s.entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-requester', name: 'Taylor' },
+          channelData: { tenant: { id: 't' } },
+          conversation: { id: 'request-dm', conversationType: 'personal' },
+          replyToId: 'request-card',
+          value: { action: { data: {} } },
+        },
+      } as never);
+
+      expect(JSON.stringify(response.body)).toContain('Retrying account request delivery');
+      await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].reviewDelivery).toBeDefined());
+      expect(s.state.accountRequests[accountRequestId].requester).toEqual(requester);
+    } finally { await s.connector.stop(); }
+  });
+
+  it('shows recoverable status on a stale submission from a requester who is now registered', async () => {
+    const s = await accountSetup();
+    try {
+      s.state.accountRequests[accountRequestId] = accountRequest(undefined, {
+        status: 'approved',
+        resolvedAt: new Date().toISOString(),
+        requester: { ...requester, externalId: 'aad-1', conversationId: 'conv-1' },
+      });
+      const response = await s.handlers.onAccountRequest(s.entry, {
+        send: vi.fn(),
+        activity: {
+          from: { aadObjectId: 'aad-1', name: 'Alice' },
+          channelData: { tenant: { id: 't' } },
+          conversation: { id: 'conv-1', conversationType: 'personal' },
+          replyToId: 'stale-card',
+          value: { action: { data: { name: 'Alice' } } },
+        },
+      } as never);
+      expect(JSON.stringify(response.body)).toContain('Account request approved');
+      expect(Object.keys(s.state.accountRequests)).toEqual([accountRequestId]);
+      expect(s.sent).toHaveLength(0);
+    } finally { await s.connector.stop(); }
+  });
+
+  it('returns a disabled result and registers no review tool when account requests are inactive', async () => {
+    const s = await accountSetup({ accountRequests: undefined });
+    try {
+      const response = await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(), activity: reviewActivity(personalDelivery, approveData()),
+      } as never);
+      expect(response).toHaveProperty('body.value', 'Account requests are not enabled for this bot.');
+      expect(s.connector.tools().map((tool) => tool.name)).not.toContain('teams__review_account_request');
+      expect(s.callTool).not.toHaveBeenCalled();
+    } finally { await s.connector.stop(); }
+  });
 });
 
 it('exposes only the configured Teams tools after start', async () => {
