@@ -1,4 +1,4 @@
-import type { IAdaptiveCard, IRichTextBlock, ITextBlock } from '@microsoft/teams.cards';
+import type { IAdaptiveCard, IRichTextBlock, IShowCardAction, ITextBlock } from '@microsoft/teams.cards';
 import type { AccountRequest } from './account-request-state.js';
 import type { AccountReviewDecision } from './account-requests.js';
 import {
@@ -47,6 +47,23 @@ export function accountRequestCard(suggestedName: string, code: string): IAdapti
   };
 }
 
+function reviewForm(
+  requestId: string, action: AccountReviewDecision['action'], body: NonNullable<IAdaptiveCard['body']>,
+): IShowCardAction {
+  return {
+    type: 'Action.ShowCard',
+    title: action === 'approve' ? 'Approve' : 'Decline',
+    card: {
+      type: 'AdaptiveCard',
+      body,
+      actions: [{
+        type: 'Action.Execute', title: 'Confirm', verb: 'account-review',
+        associatedInputs: 'auto', data: { requestId, action },
+      }],
+    },
+  };
+}
+
 export function accountReviewCard(
   request: AccountRequest, settings: ProvisionedUserDefaults, message?: string,
 ): IAdaptiveCard {
@@ -61,43 +78,35 @@ export function accountReviewCard(
   const card: IAdaptiveCard = { type: 'AdaptiveCard', version: '1.4', body };
   if (request.status !== 'pending') return card;
 
-  body.push(
-    // Keep approval validation server-side so it never prevents a decline.
-    { type: 'Input.Text', id: 'name', label: 'Name for approval', value: request.name, maxLength: MAX_NAME },
-    {
-      type: 'Input.Text', id: 'groups', label: 'Groups (JSON array)',
-      value: JSON.stringify(settings.groups), isMultiline: true,
-    },
-    {
-      type: 'Input.Text', id: 'contacts', label: 'Contacts (JSON array)',
-      value: JSON.stringify(settings.contacts), isMultiline: true,
-    },
-    {
-      type: 'Input.Text', id: 'contactGroups', label: 'Contact groups (JSON array)',
-      value: JSON.stringify(settings.contactGroups), isMultiline: true,
-    },
-    {
-      type: 'Input.Text', id: 'workspaceRoot', label: 'Workspace root',
-      value: settings.workspaceRoot, maxLength: MAX_WORKSPACE_ROOT,
-    },
-    {
-      type: 'Input.Text', id: 'tools', label: 'Tool policies (JSON object)',
-      value: JSON.stringify(provisionedUserSettings(settings).tools), isMultiline: true,
-    },
-    {
+  // An invoke gathers inputs from its own card and its ancestors, never a sibling.
+  card.actions = [
+    reviewForm(request.id, 'approve', [
+      { type: 'Input.Text', id: 'name', label: 'Name for approval', value: request.name, maxLength: MAX_NAME },
+      {
+        type: 'Input.Text', id: 'groups', label: 'Groups (JSON array)',
+        value: JSON.stringify(settings.groups), isMultiline: true,
+      },
+      {
+        type: 'Input.Text', id: 'contacts', label: 'Contacts (JSON array)',
+        value: JSON.stringify(settings.contacts), isMultiline: true,
+      },
+      {
+        type: 'Input.Text', id: 'contactGroups', label: 'Contact groups (JSON array)',
+        value: JSON.stringify(settings.contactGroups), isMultiline: true,
+      },
+      {
+        type: 'Input.Text', id: 'workspaceRoot', label: 'Workspace root',
+        value: settings.workspaceRoot, maxLength: MAX_WORKSPACE_ROOT,
+      },
+      {
+        type: 'Input.Text', id: 'tools', label: 'Tool policies (JSON object)',
+        value: JSON.stringify(provisionedUserSettings(settings).tools), isMultiline: true,
+      },
+    ]),
+    reviewForm(request.id, 'decline', [{
       type: 'Input.Text', id: 'reason', label: 'Decline reason (optional)',
       maxLength: MAX_NOTE_OR_REASON, isMultiline: true,
-    },
-  );
-  card.actions = [
-    {
-      type: 'Action.Execute', title: 'Approve', verb: 'account-review',
-      data: { requestId: request.id, action: 'approve' },
-    },
-    {
-      type: 'Action.Execute', title: 'Decline', verb: 'account-review',
-      data: { requestId: request.id, action: 'decline' },
-    },
+    }]),
   ];
   return card;
 }

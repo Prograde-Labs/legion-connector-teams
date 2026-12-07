@@ -43,16 +43,18 @@ describe('account request cards', () => {
       workspaceRoot: 'teams',
       tools: { communicate: { policy: 'auto', scope: { to: { enum: ['helpdesk'] } } } },
     });
-    expect(inputs(card)).toEqual([
+    const approve = card.actions?.filter((action) => action.type === 'Action.ShowCard')
+      .find((action) => action.title === 'Approve')?.card;
+    expect(approve?.type).toBe('AdaptiveCard');
+    expect(inputs(approve!)).toEqual([
       expect.objectContaining({ id: 'name', value: pending.name, maxLength: 120 }),
       expect.objectContaining({ id: 'groups', value: '["staff"]' }),
       expect.objectContaining({ id: 'contacts', value: '[]' }),
       expect.objectContaining({ id: 'contactGroups', value: '["assistants"]' }),
       expect.objectContaining({ id: 'workspaceRoot', value: 'teams', maxLength: 1024 }),
       expect.objectContaining({ id: 'tools' }),
-      expect.objectContaining({ id: 'reason', maxLength: 500 }),
     ]);
-    expect(JSON.parse(inputs(card).find(({ id }) => id === 'tools')!.value!)).toEqual({
+    expect(JSON.parse(inputs(approve!).find(({ id }) => id === 'tools')!.value!)).toEqual({
       communicate: { policy: 'auto', scope: { to: { enum: ['helpdesk'] } } },
       approval_response: 'auto',
       list_conversations: 'auto',
@@ -60,15 +62,34 @@ describe('account request cards', () => {
       query_usage: 'auto',
       compact_conversation: 'auto',
     });
-    expect(card.actions).toEqual([
+    expect(approve?.actions).toEqual([
       expect.objectContaining({
-        type: 'Action.Execute', verb: 'account-review', data: { requestId: 'request-1', action: 'approve' },
-      }),
-      expect.objectContaining({
-        type: 'Action.Execute', verb: 'account-review', data: { requestId: 'request-1', action: 'decline' },
+        type: 'Action.Execute', verb: 'account-review', associatedInputs: 'auto',
+        data: { requestId: 'request-1', action: 'approve' },
       }),
     ]);
-    expect(inputs(card).find(({ id }) => id === 'name')?.isRequired).not.toBe(true);
+  });
+
+  it('scopes the decline invoke to the optional reason by keeping the parent text-only and the forms siblings', () => {
+    const card = accountReviewCard(pending, {});
+    expect(card.body?.every(({ type }) => type === 'TextBlock' || type === 'RichTextBlock')).toBe(true);
+    expect(card.actions).toEqual([
+      expect.objectContaining({ type: 'Action.ShowCard', title: 'Approve' }),
+      expect.objectContaining({ type: 'Action.ShowCard', title: 'Decline' }),
+    ]);
+    const decline = card.actions?.filter((action) => action.type === 'Action.ShowCard')
+      .find((action) => action.title === 'Decline')?.card;
+    expect(decline?.type).toBe('AdaptiveCard');
+    expect(decline?.body).toEqual([
+      expect.objectContaining({ type: 'Input.Text', id: 'reason', maxLength: 500 }),
+    ]);
+    expect(inputs(decline!)[0]?.isRequired).not.toBe(true);
+    expect(decline?.actions).toEqual([
+      expect.objectContaining({
+        type: 'Action.Execute', verb: 'account-review', associatedInputs: 'auto',
+        data: { requestId: 'request-1', action: 'decline' },
+      }),
+    ]);
   });
 
   it('shows requester-authored text as literal runs without inline actions', () => {
