@@ -30,7 +30,7 @@ function fixture() {
   type PairArgs = {
     participantId: string; connector: string; externalId: string;
   };
-  const pair = vi.fn(async (args: PairArgs): Promise<ToolResult> => {
+  const linkIdentity = async (args: PairArgs): Promise<ToolResult> => {
     const { participantId, connector, externalId } = args;
     const participant = participants.get(participantId);
     const owner = collective.findByIdentity(connector, externalId);
@@ -42,7 +42,8 @@ function fixture() {
       identities: [...(participant.identities ?? []), { connector, externalId }],
     });
     return { status: 'success', data: args };
-  });
+  };
+  const pair = vi.fn(linkIdentity);
   const callTool = vi.fn<ConnectorContext['callTool']>(async (_caller, tool, args) => {
     if (tool === 'create_user') return { result: await create(args as { id: string; name: string }), conversationId: '' };
     if (tool === 'pair') return { result: await pair(args as PairArgs), conversationId: '' };
@@ -58,6 +59,7 @@ function fixture() {
   return {
     service: build(emptyState()), restart, snapshots, store, participants, collective,
     callTool, create, pair, advance,
+    manuallyPair: (participantId: string) => linkIdentity({ participantId, connector: 'teams', externalId: 'aad' }),
   };
 }
 
@@ -147,7 +149,7 @@ describe('AccountRequests', () => {
   });
 
   it('does not pair before the successful creation is durable in connector state', async () => {
-    const { service, store, create, pair, restart } = fixture();
+    const { service, store, create, pair, restart, manuallyPair } = fixture();
     const request = await service.submit(requester, { name: 'Taylor' });
     const write = create.getMockImplementation()!;
     create.mockImplementationOnce(async (args) => {
@@ -158,11 +160,15 @@ describe('AccountRequests', () => {
     await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow('Cannot save creation');
     expect(pair).not.toHaveBeenCalled();
     expect(service.lookup(requester)?.status).toBe('creating');
-    await expect(restart().decide(request.id, 'reviewer', approve)).resolves.toMatchObject({
+    const recovered = restart();
+    await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator.*manually pair/i);
+    expect(recovered.lookup(requester)?.status).toBe('creating');
+    expect(await manuallyPair(`teams-request-${request.id}`)).toMatchObject({ status: 'success' });
+    await expect(recovered.decide(request.id, 'reviewer', approve)).resolves.toMatchObject({
       request: { status: 'approved' }, changed: true,
     });
     expect(create).toHaveBeenCalledTimes(1);
-    expect(pair).toHaveBeenCalledTimes(1);
+    expect(pair).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -191,7 +197,7 @@ describe('AccountRequests', () => {
   });
 
   it('keeps a reservation when core returns an error after a write that is only visible after restart', async () => {
-    const { service, restart, create, pair, participants } = fixture();
+    const { service, restart, create, pair, participants, manuallyPair } = fixture();
     const request = await service.submit(requester, { name: 'Taylor' });
     const id = `teams-request-${request.id}`;
     const coreDisk = new Map<string, DirectoryParticipant>();
@@ -204,11 +210,13 @@ describe('AccountRequests', () => {
     participants.set(id, coreDisk.get(id)!);
     const recovered = restart();
     expect(recovered.lookup(requester)?.status).toBe('creating');
+    await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator.*manually pair/i);
+    expect(await manuallyPair(id)).toMatchObject({ status: 'success' });
     await expect(recovered.decide(request.id, 'reviewer', approve)).resolves.toMatchObject({
       request: { status: 'approved' }, changed: true,
     });
     expect(create).toHaveBeenCalledTimes(1);
-    expect(pair).toHaveBeenCalledTimes(1);
+    expect(pair).not.toHaveBeenCalled();
   });
 
   it('keeps the reservation after an unknown rejection and a later definite denial', async () => {
@@ -222,8 +230,8 @@ describe('AccountRequests', () => {
     expect(recovered.lookup(requester)?.status).toBe('creating');
   });
 
-  it('reconciles a participant written before the creation call threw', async () => {
-    const { service, restart, create, pair } = fixture();
+  it('reconciles a manually linked participant written before the creation call threw', async () => {
+    const { service, restart, create, pair, manuallyPair } = fixture();
     const request = await service.submit(requester, { name: 'Taylor' });
     const write = create.getMockImplementation()!;
     create.mockImplementationOnce(async (args) => {
@@ -233,11 +241,13 @@ describe('AccountRequests', () => {
     await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow('Interrupted after writing');
     const recovered = restart();
     expect(recovered.lookup(requester)?.status).toBe('creating');
+    await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator.*manually pair/i);
+    expect(await manuallyPair(`teams-request-${request.id}`)).toMatchObject({ status: 'success' });
     await expect(recovered.decide(request.id, 'reviewer', approve)).resolves.toMatchObject({
       request: { status: 'approved' }, changed: true,
     });
     expect(create).toHaveBeenCalledTimes(1);
-    expect(pair).toHaveBeenCalledTimes(1);
+    expect(pair).not.toHaveBeenCalled();
   });
 
   it('does not adopt a mismatched participant at the reserved ID on recovery', async () => {
@@ -304,6 +314,34 @@ describe('AccountRequests', () => {
     expect(restart().lookup(requester)?.status).toBe('blocked');
     expect(callTool).not.toHaveBeenCalled();
   });
+
+  it.each(['interruption', 'failed block save'])(
+    'does not adopt a matching collision during the creating save after %s',
+    async (failure) => {
+      const { service, restart, store, participants, callTool } = fixture();
+      const request = await service.submit(requester, { name: 'Taylor' });
+      const id = `teams-request-${request.id}`;
+      const target = { id, name: 'Taylor A', type: 'user', status: 'active' };
+      const save = store.save.getMockImplementation()!;
+      store.save.mockImplementationOnce(save);
+      store.save.mockImplementationOnce(async (state) => {
+        expect(state.accountRequests[request.id].status).toBe('creating');
+        await save(state);
+        participants.set(id, target);
+        if (failure === 'interruption') throw new Error('Interrupted after commit');
+        store.save.mockRejectedValueOnce(new Error('Cannot save block'));
+      });
+      await expect(service.decide(request.id, 'reviewer', approve)).rejects.toThrow(
+        failure === 'interruption' ? 'Interrupted after commit' : 'Cannot save block',
+      );
+      const recovered = restart();
+      expect(recovered.lookup(requester)?.status).toBe('creating');
+      await expect(recovered.decide(request.id, 'reviewer', approve)).rejects.toThrow(/operator.*manually pair/i);
+      expect(recovered.lookup(requester)?.status).toBe('creating');
+      expect(participants.get(id)).toEqual(target);
+      expect(callTool).not.toHaveBeenCalled();
+    },
+  );
 
   it('never adopts a matching participant when the first create call reports an ID collision', async () => {
     const { service, restart, create, pair, participants } = fixture();

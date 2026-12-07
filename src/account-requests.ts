@@ -183,9 +183,14 @@ export class AccountRequests {
       const target = this.options.collective.get(creation.id);
       if (target) {
         this.checkTarget(request, creation, target);
-      } else {
-        await this.create(request, reviewerId, creation, false);
+        if (owner?.id === creation.id) return this.finish(request, 'approved');
+        // The reservation does not prove that this connector created the target.
+        throw new Error(
+          `Creation of ${creation.id} is uncertain; ask an operator to verify the participant and manually pair ` +
+          `the Teams identity for account request ${request.id} before retrying`,
+        );
       }
+      await this.create(request, reviewerId, creation, false);
     }
     if (request.status === 'creating') request = await this.persist({ ...request, status: 'created' });
     return this.pair(request, reviewerId, creation);
