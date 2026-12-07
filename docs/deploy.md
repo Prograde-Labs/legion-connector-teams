@@ -43,6 +43,43 @@ Use `scripts/provision-teams-bot.mjs` for each participant or `scripts/provision
 
 The generated Teams app manifest is version `1.2.0` and advertises the `/new`, `/switch`, `/compact`, `/context`, `/whoami`, `/pair`, and `/help` commands. It includes `personal`, `groupChat`, and `team` scopes and no RSC permissions. Updating an existing install requires uploading the new package (or updating the app) in Teams; the command list and `team` scope are not picked up from a bot restart alone.
 
+## Account requests
+
+`accountRequests` lets an unpaired user request an account from a personal chat and a reviewer approve or decline it from an Adaptive Card. It applies only under `unknownUserPolicy: "pairing"`; without the option the connector keeps the code-only prompt. Configure exactly one destination participant:
+
+```json
+{
+  "unknownUserPolicy": "pairing",
+  "accountRequests": { "reviewDestinationParticipantId": "teams-onboarding" }
+}
+```
+
+The destination can be a paired Teams user (1:1 chat), a group chat, or a standard channel. The connector sends through the bot that received the request, so that bot must be installed for a personal destination, present in the group, or installed in the channel's team. Channels also need `channels: true`, a registered channel participant, and a prior @mention so a standard-channel record exists for this tenant; a manually paired channel identity alone is rejected. Private and shared channels are rejected, and group or channel review cards are visible to their members.
+
+Reviewer grants live in the reviewer participant's `tools` map, not in connector options:
+
+```json
+{
+  "tools": {
+    "teams__review_account_request": "auto",
+    "create_user": "auto",
+    "pair": "auto"
+  }
+}
+```
+
+Decline needs only the review tool; approve also needs `create_user` and `pair`, all run as the clicking reviewer. Each policy must be `auto` (optionally scoped); `requires_approval` or a missing grant refuses the click without executing the action. The review tool is registered whenever account requests are active, even if `tools` disables the connector's card tools.
+
+Operational notes:
+
+- Requests live in the connector state (v3). Preserve and back it up with the rest of the state directory. An older v3 file without account requests loads with none.
+- Approval reserves `teams-request-<request-id>` before `create_user` and records creation before `pair`. If a restart leaves a request in `creating`, verify the reserved participant, use Legion's `pair` tool as an authorized operator to link that participant to the requester's Teams identity, then have the reviewer click Retry pairing. If the reserved participant does not match the request's recorded target, an operator must resolve it; do not silently substitute another ID.
+- If another path paired the Teams identity first, the request closes as already paired and any partial creation is left for the operator. Do not replace the existing link.
+- A reserved-ID collision refuses approval for operator attention and may mark the request `blocked`; the connector will not retry it. Resolve the conflicting participant and the request state before expecting further decisions.
+- Pending requests expire after 7 days and final outcomes are retained for 7 days. A request that already created an account stays open until pairing succeeds or an operator resolves it.
+- Delivery failures leave a Retry delivery action in the requester's DM and can be retried without resubmitting. Card-update and requester-notification failures are logged separately and do not change the decision; look for `[teams] Account request <id>: ...` log lines.
+- Live verification: from an unpaired test user DM, submit a request and review it once to a paired user, once to a group chat with the bot present, and once to a standard channel with the bot installed. Confirm prefilled values, persisted participant settings and Teams link, a decline, an unpaired or unprivileged click, an unavailable destination with retry, and removing then restoring the reviewer's `pair` grant before Retry pairing. Confirm the requester's DM receives the outcome and the shared card loses its inputs after the decision.
+
 ## Operations and troubleshooting
 
 - Watch for `[legion] external connector 'teams' started` in Legion logs. This only confirms connector startup, not that each bot is usable.

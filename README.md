@@ -60,7 +60,8 @@ Options and defaults:
 | `channels` | `true` | Enable standard team-channel participation. |
 | `channelReplyHint` | `"Reply with @{bot} to continue this thread."` | Suffix appended to the final text of channel turns; `{bot}` expands to the bot name, and `null` disables it. |
 | `provisionerId` | `operator` | Caller for `create_user` and legacy `modify_user` during provisioning. |
-| `provisionedUserDefaults` | unset | Starting settings for users created by auto-provisioning or code-only `/pair`. |
+| `provisionedUserDefaults` | unset | Starting settings for users created by auto-provisioning, code-only `/pair`, or account requests; also prefills the account review form. |
+| `accountRequests` | unset | `{ "reviewDestinationParticipantId": "<participant-id>" }`; enables personal-chat account requests under `unknownUserPolicy: "pairing"`. |
 | `pairingParticipantId` | unset | Caller for `pair`; defaults to the sender, or the provisioner during auto-provisioning. |
 | `pairingTtlSeconds` | `600` | Pairing code lifetime. |
 | `maxDetail` | `standard` | `minimal`, `standard`, or `full`. |
@@ -86,7 +87,7 @@ Each Teams-facing agent has a `teams-bot` identity whose `externalId` is its app
 
 Users have a `teams` identity whose `externalId` is their Entra `aadObjectId` (the connector falls back to the Teams sender ID if absent). Unknown users default to receiving a pairing code. They give the code to a registered user, who runs `/pair <code>` to create a participant from the pending identity, or `/pair <code> <participant-id>` to pair it to an existing participant, in a personal chat or a group chat with the same bot. The connector calls Legion's core `pair` tool, subject to the caller's AuthEngine policy. Both creation paths use `create_user` as `provisionerId` (default `operator`) and require `pair` for the pairing caller. Configure `pairingParticipantId` to choose that caller.
 
-Use `provisionedUserDefaults` to set `groups`, `contacts`, `contactGroups`, `workspaceRoot`, or `tools` for newly created participants. Use `"contacts": []` to set an explicit empty contact list; omitting `contacts` leaves the Legion default in effect.
+Use `provisionedUserDefaults` to set `groups`, `contacts`, `contactGroups`, `workspaceRoot`, or `tools` for newly created participants, including those created by an approved account request (it prefills the review form). Use `"contacts": []` to set an explicit empty contact list; omitting `contacts` leaves the Legion default in effect.
 
 ```json
 {
@@ -97,6 +98,15 @@ Use `provisionedUserDefaults` to set `groups`, `contacts`, `contactGroups`, `wor
     "workspaceRoot": "teams",
     "tools": { "compact_conversation": "requires_approval" }
   }
+}
+```
+
+Account requests are a sibling option in the same `options` object. Enabling them under `pairing` requires the exact review destination participant:
+
+```json
+{
+  "unknownUserPolicy": "pairing",
+  "accountRequests": { "reviewDestinationParticipantId": "teams-onboarding" }
 }
 ```
 
@@ -118,6 +128,49 @@ Already paired participants keep their settings. To enable `/switch`, `/context`
 ```
 
 Commands fail closed when a grant is missing: the core tool error appears in the reply.
+
+### Account requests
+
+Set `accountRequests` to let an unregistered person request a Legion account from a personal Teams chat and have a paired user approve it from a card. The option is active only under `unknownUserPolicy: "pairing"`; group chats and channels keep their existing onboarding, and the same configuration under another policy is validated but ignored. Without `accountRequests`, an unpaired sender keeps receiving the existing code prompt.
+
+```json
+{
+  "unknownUserPolicy": "pairing",
+  "accountRequests": { "reviewDestinationParticipantId": "teams-onboarding" }
+}
+```
+
+`reviewDestinationParticipantId` is the only account-request option. It must name an active participant with a `teams` (personal), `teams-group` (group chat), or `teams-channel` (standard channel) identity. If the participant has more than one, channel is preferred, then group, then personal. The connector posts the review card through the bot that received the request, to that exact destination; it never substitutes a fallback chat.
+
+The request card prefills a display name from Teams and takes an optional note. The requester's name and note are shown in the review destination, along with the prefilled provisioning fields, so a group or channel destination makes them visible to every member who can read it. The card keeps the `/pair <code>` and `/pair <code> <participant-id>` fallback; both forms still redeem an existing code and are unchanged by this feature.
+
+A personal destination opens a 1:1 chat with the reviewer, so the requesting bot must be installed for that user. A group destination needs the bot in the group and `groupChats` enabled. A standard channel destination needs `channels` enabled, the bot installed in the team, and a recorded standard-channel thread: register the channel through the normal onboarding, then @mention the bot there once. A paired channel identity alone is not enough; delivery fails with “Mention the bot in the configured standard Teams channel, then retry delivery” until that mention has been recorded. Private and shared channels are rejected. Channel review cards are top-level posts and are updated in their thread.
+
+Submission is persisted before the review card is sent. If delivery fails, the requester's status card offers Retry delivery, and another message in the same DM also shows the current status. Retries reuse the same request and route to the configured destination. A repeated submission returns the existing open request with its current status; one open request is kept per tenant and Teams identity across bots, and delivery stays attached to the original bot and DM.
+
+The review card shows the requested name and note and prefills name, groups, contacts, contactGroups, workspaceRoot, and the tool-policy map. Array fields accept JSON arrays and the tool field accepts a JSON object; a blank optional field is omitted and `[]` explicitly clears a list. The tool field starts as the connector's full six-grant map (`communicate`, `approval_response`, `list_conversations`, `get_conversation`, `query_usage`, `compact_conversation`) merged with `provisionedUserDefaults.tools`, and the reviewer's edit replaces that map; Legion still adds its subscription defaults. Settings are validated again when the decision runs, and a validation or policy failure leaves the request open for another attempt. Decline takes an optional reason and ignores provisioning fields.
+
+The click runs `teams__review_account_request` as the clicking Teams user. The tool is registered whenever account requests are active, independent of the connector's `tools` option, but each participant must grant it. The clicker must be a paired, non-retired user participant with a `teams` identity; group, channel, unpaired, and retired identities are rejected. There is no connector reviewer allowlist: AuthEngine and the participant's tool policies decide who may act. Decline needs only `teams__review_account_request`. Approve also calls `create_user` and `pair` as that same reviewer, so it needs both grants as well. These are participant policies, not connector options:
+
+```json
+{
+  "tools": {
+    "teams__review_account_request": "auto",
+    "create_user": "auto",
+    "pair": "auto"
+  }
+}
+```
+
+Each policy must be `auto` (optionally with a `scope`) because the connector's call path cannot complete a `requires_approval` decision from Teams; a missing or approval-gated grant refuses the click and leaves the request open. Scopes must admit the generated `teams-request-<request-id>` participant and the requester's Teams identity. Normal AuthEngine scoping applies to the review tool's `requestId` and `action` arguments as well.
+
+Approval reserves the participant ID `teams-request-<request-id>` before creating it and records creation before pairing. If creation succeeds and pairing fails, the card becomes “Account created; Teams pairing pending” with Retry pairing; that retry uses the saved name and settings and never reads the editable fields again. If the connector restarts while a request is `creating` and the reserved participant exists but cannot be proven to belong to this request, the click fails, the card returns to the in-progress view, and the logged error asks an operator to verify the participant and manually pair it before the reviewer retries. If another path already paired the Teams identity to a different participant, the request closes as already paired and any partial creation is left for the operator; the connector never replaces the existing link. If the reserved ID is already in use, approval is refused for operator attention; depending on when the collision is observed, the request may be marked `blocked`. A collision is not retried automatically.
+
+Decline ignores provisioning fields, and final cards show the saved status, requested name and note, and any reason without editable inputs. Replayed clicks on a closed card report the saved outcome instead of repeating the decision. Pending requests expire after seven days and final outcomes are kept for seven days; a request that already created an account remains recoverable until pairing succeeds or an operator resolves it.
+
+A failed notification to the original DM is logged and does not undo the decision; an unpaired requester's next message in that DM shows the recorded status, and a stale status card's Retry delivery does the same. Once approval pairs the identity, later messages run as the new participant. If a card update fails, the connector logs it separately and posts a safe read-only follow-up instead of a form. Look for `[teams] Account request <id>: ...` log lines when reconciling a request.
+
+Card review differs from the legacy pairing paths. `/pair <code>` and `/pair <code> <participant-id>` keep their caller rules: in personal and group chats they call `pair` as `pairingParticipantId` when configured, otherwise as the registered human who typed the command; in a channel they always call it as that human, and creation uses `provisionerId`. Card approval always runs `create_user` and `pair` as the reviewer who clicked, with no `provisionerId` or `pairingParticipantId` override. Auto-provisioning is unchanged.
 
 Group chats are modelled as one Legion `user` participant with a `teams-group` identity whose `externalId` is the Teams conversation ID. The group uses the same `unknownUserPolicy` as personal chats. With `auto-provision`, the participant ID is `teams-group-<name>-<hash>`; unnamed groups use `Teams group <hash>`. Group messages are prefixed with the sender's name by default. `/new`, `/switch`, `/compact`, `/context`, and `/whoami` act on the group, while `/pair` runs as the registered human who typed it. Replies are routed back through the Legion conversation target map, so a fallback participant paired to several groups still answers in the originating group.
 
@@ -247,7 +300,7 @@ tool buttons.
 - `teams__update_card` accepts a Legion message ID or a Teams activity ID as `messageId`, plus an optional `conversationId` for a raw activity ID the connector has not recorded. Only messages the caller's bot sent can be updated; recorded inbound messages are rejected.
 - Reactions by Legion message ID only work on messages the connector recorded: the last streamed text segment of a turn and `deliverMessage` sends. Earlier narration segments, approval cards, and `reply()` fallbacks are not recorded.
 
-**State migration.** The state schema is now v3, which adds message records. State migrates forward automatically on load (v1/v2 to v3). An older connector binary that reads v3 state backs it up and starts empty, so a downgrade resets state.
+**State migration.** The state schema is now v3, which adds message records and account requests. State migrates forward automatically on load (v1/v2 to v3), and a v3 file without an `accountRequests` map loads with no requests. An older connector binary that reads v3 state backs it up and starts empty, so a downgrade resets state.
 
 ### Updating cards
 
