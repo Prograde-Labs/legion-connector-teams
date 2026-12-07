@@ -1,6 +1,41 @@
 import { describe, expect, it } from 'vitest';
 import { resolveOptions } from './options.js';
 
+describe('resolveOptions account requests', () => {
+  it('leaves account requests disabled when omitted', () => {
+    expect(resolveOptions({}).accountRequests).toBeUndefined();
+  });
+
+  it('trims the review destination under the default pairing policy', () => {
+    expect(resolveOptions({
+      accountRequests: { reviewDestinationParticipantId: '  teams-onboarding  ' },
+    }).accountRequests).toEqual({ reviewDestinationParticipantId: 'teams-onboarding' });
+  });
+
+  it.each(['auto-provision', 'reject', 'fallback'] as const)('leaves the feature inactive under %s', (unknownUserPolicy) => {
+    expect(resolveOptions({
+      unknownUserPolicy,
+      accountRequests: { reviewDestinationParticipantId: 'teams-onboarding' },
+    }).accountRequests).toBeUndefined();
+  });
+
+  it.each([
+    null, [], 'teams-onboarding', new Map(), {},
+    { reviewDestinationParticipantId: '  ' },
+    { reviewDestinationParticipantId: 42 },
+    { reviewDestinationParticipantId: 'teams-onboarding', fallback: 'other' },
+  ])('rejects invalid account request configuration %j', (accountRequests) => {
+    expect(() => resolveOptions({ accountRequests: accountRequests as never })).toThrow(/accountRequests/);
+  });
+
+  it('validates the configuration even under an incompatible policy', () => {
+    expect(() => resolveOptions({
+      unknownUserPolicy: 'reject',
+      accountRequests: { reviewDestinationParticipantId: '' },
+    })).toThrow(/accountRequests\.reviewDestinationParticipantId/);
+  });
+});
+
 describe('resolveOptions provisioned user defaults', () => {
   it('leaves the template undefined when omitted', () => {
     expect(resolveOptions({}).provisionedUserDefaults).toBeUndefined();
