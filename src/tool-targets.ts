@@ -1,8 +1,8 @@
 import type { BotPool, TeamsAppLike } from './bot-pool.js';
-import type { CollectiveLike } from './directory.js';
+import type { CollectiveLike, DirectoryParticipant } from './directory.js';
 import { describeError } from './errors.js';
 import type { ResolvedOptions } from './options.js';
-import type { StateStore, TeamsState } from './state.js';
+import type { ConversationType, StateStore, TeamsState } from './state.js';
 import { lookupMessageByActivityId, lookupMessageByLegionId } from './tool-state.js';
 
 export interface TeamsToolDeps {
@@ -70,13 +70,139 @@ function isDisabledChannel(
 const channelDisabledError = (conversationId: string): string =>
   `conversation '${conversationId}' is a channel and channels are disabled`;
 
+interface ConversationTarget {
+  conversationId: string;
+  key?: string;
+}
+
+interface ExactConversationTarget extends ConversationTarget {
+  conversationType: ConversationType;
+}
+
+function nonBlankId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+async function createPersonalTarget(
+  state: TeamsState, app: TeamsAppLike, key: string, externalId: string, tenantId?: string, exact = false,
+): Promise<Resolved<ConversationTarget>> {
+  try {
+    const conversation = await app.api.conversations.create({
+      members: [{ id: externalId }],
+      tenantId,
+      channelData: { tenant: { id: tenantId } },
+    });
+    if (exact && !nonBlankId(conversation.id)) return fail('Teams did not return a personal conversation ID');
+    state.conversations[key] = {
+      conversationId: conversation.id,
+      conversationType: 'personal',
+      externalId,
+      tenantId,
+      updatedAt: new Date().toISOString(),
+    };
+    return succeed({ conversationId: conversation.id, key });
+  } catch (error) {
+    return fail(`Teams conversation creation failed: ${describeError(error)}`);
+  }
+}
+
+async function resolveExactTarget(
+  deps: TeamsToolDeps, appId: string, app: TeamsAppLike, participant: DirectoryParticipant, tenantId: string,
+): Promise<Resolved<ExactConversationTarget>> {
+  const { id: participantId, identities } = participant;
+  if ((participant.status ?? 'active') !== 'active') return fail(`participant '${participantId}' is not active`);
+  const identity = identities?.find((item) => item.connector === 'teams-channel') ??
+    identities?.find((item) => item.connector === 'teams-group') ??
+    identities?.find((item) => item.connector === 'teams');
+  if (!identity || !nonBlankId(identity.externalId)) return fail(`participant '${participantId}' has no Teams identity`);
+
+  const { externalId } = identity;
+  const conversationType = identity.connector === 'teams-channel' ? 'channel'
+    : identity.connector === 'teams-group' ? 'groupChat' : 'personal';
+  if (conversationType === 'channel') {
+    if (!deps.options.channels) return fail(channelDisabledError(externalId));
+    if (externalId.includes(';') || externalId.trim() !== externalId) {
+      return fail(`channel identity '${externalId}' is not a top-level channel`);
+    }
+    // A paired identity alone does not prove the channel is a standard channel the
+    // bot has been added to. Require an inbound thread record that explicitly
+    // records the standard subtype, this bot's tenant, and the same channel.
+    let verifiedStandardThread = false;
+    for (const [key, record] of Object.entries(deps.state.conversations)) {
+      if (!key.startsWith(`${appId}:`) ||
+          (record.channelId !== externalId && record.externalId !== externalId && record.conversationId !== externalId)) {
+        continue;
+      }
+      if (record.channelType !== undefined && record.channelType !== 'standard') {
+        return fail(`channel '${externalId}' is not a standard channel`);
+      }
+      if (record.tenantId !== undefined && record.tenantId !== tenantId) {
+        return fail(`stored channel '${externalId}' belongs to another tenant`);
+      }
+      if ((record.channelId !== undefined && record.channelId !== externalId) ||
+          (record.externalId !== undefined && record.externalId !== externalId)) {
+        return fail(`stored Teams route for '${participantId}' does not match its destination`);
+      }
+      if (record.conversationType === 'channel' && record.channelId === externalId &&
+          record.externalId === externalId && record.tenantId === tenantId &&
+          record.channelType === 'standard' && nonBlankId(record.conversationId) &&
+          record.conversationId !== externalId) {
+        verifiedStandardThread = true;
+      }
+    }
+    if (!verifiedStandardThread) {
+      return fail('Mention the bot in the configured standard Teams channel, then retry delivery.');
+    }
+  }
+  if (conversationType === 'groupChat' && !deps.options.groupChats) {
+    return fail(`conversation '${externalId}' is a group chat and group chats are disabled`);
+  }
+
+  const prefix = `${appId}:${participantId}`;
+  const key = conversationType === 'personal' ? prefix : `${prefix}:${externalId}`;
+  const existing = deps.state.conversations[key];
+  if (existing) {
+    if (existing.conversationType !== conversationType || existing.externalId !== externalId ||
+        (existing.tenantId !== undefined && existing.tenantId !== tenantId) ||
+        !nonBlankId(existing.conversationId) ||
+        (conversationType !== 'personal' && existing.conversationId !== externalId) ||
+        (conversationType === 'channel' && existing.channelId !== undefined && existing.channelId !== externalId)) {
+      return fail(`stored Teams route for '${participantId}' does not match its destination`);
+    }
+    return succeed({ conversationId: existing.conversationId, conversationType, key });
+  }
+  if (conversationType === 'personal') {
+    const created = await createPersonalTarget(deps.state, app, key, externalId, tenantId, true);
+    return created.ok ? succeed({ ...created.value, conversationType }) : created;
+  }
+
+  deps.state.conversations[key] = {
+    conversationId: externalId,
+    conversationType,
+    externalId,
+    tenantId,
+    ...(conversationType === 'channel' ? { channelId: externalId } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  return succeed({ conversationId: externalId, conversationType, key });
+}
+
+export function resolveConversationTarget(
+  deps: TeamsToolDeps, appId: string, app: TeamsAppLike,
+  args: { participantId: string; exact: { tenantId: string } },
+): Promise<Resolved<ExactConversationTarget>>;
+export function resolveConversationTarget(
+  deps: TeamsToolDeps, appId: string, app: TeamsAppLike,
+  args: { participantId?: string; conversationId?: string },
+): Promise<Resolved<ConversationTarget>>;
 export async function resolveConversationTarget(
   deps: TeamsToolDeps,
   appId: string,
   app: TeamsAppLike,
-  args: { participantId?: string; conversationId?: string },
-): Promise<Resolved<{ conversationId: string; key?: string }>> {
+  args: { participantId?: string; conversationId?: string; exact?: { tenantId: string } },
+): Promise<Resolved<ConversationTarget>> {
   if (args.conversationId !== undefined) {
+    if (args.exact) return fail('an exact destination requires a participantId');
     const key = conversationForApp(deps.state, appId, args.conversationId);
     if (!key) {
       return fail(`conversation '${args.conversationId}' does not belong to the caller's bot`);
@@ -95,6 +221,7 @@ export async function resolveConversationTarget(
   if (!participant) {
     return fail(`participant '${participantId}' not found`);
   }
+  if (args.exact) return resolveExactTarget(deps, appId, app, participant, args.exact.tenantId);
 
   const channel = deps.options.channels
     ? participant.identities?.find((item) => item.connector === 'teams-channel')
@@ -153,23 +280,7 @@ export async function resolveConversationTarget(
     return succeed({ conversationId: variant.conversationId, key: variantKey });
   }
 
-  try {
-    const conversation = await app.api.conversations.create({
-      members: [{ id: user.externalId }],
-      tenantId: deps.options.tenantId,
-      channelData: { tenant: { id: deps.options.tenantId } },
-    });
-    deps.state.conversations[key] = {
-      conversationId: conversation.id,
-      conversationType: 'personal',
-      externalId: user.externalId,
-      tenantId: deps.options.tenantId,
-      updatedAt: new Date().toISOString(),
-    };
-    return succeed({ conversationId: conversation.id, key });
-  } catch (error) {
-    return fail(`Teams conversation creation failed: ${describeError(error)}`);
-  }
+  return createPersonalTarget(deps.state, app, key, user.externalId, deps.options.tenantId);
 }
 
 export interface ResolveMessageArgs {

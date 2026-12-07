@@ -1,6 +1,105 @@
 import { describe, expect, it } from 'vitest';
 import { resolveOptions } from './options.js';
 
+describe('resolveOptions account requests', () => {
+  it('leaves account requests disabled when omitted', () => {
+    expect(resolveOptions({}).accountRequests).toBeUndefined();
+  });
+
+  it('trims the review destination under the default pairing policy', () => {
+    expect(resolveOptions({
+      accountRequests: { reviewDestinationParticipantId: '  teams-onboarding  ' },
+    }).accountRequests).toEqual({ reviewDestinationParticipantId: 'teams-onboarding' });
+  });
+
+  it.each(['auto-provision', 'reject', 'fallback'] as const)('leaves the feature inactive under %s', (unknownUserPolicy) => {
+    expect(resolveOptions({
+      unknownUserPolicy,
+      accountRequests: { reviewDestinationParticipantId: 'teams-onboarding' },
+    }).accountRequests).toBeUndefined();
+  });
+
+  it.each([
+    null, [], 'teams-onboarding', new Map(), {},
+    { reviewDestinationParticipantId: '  ' },
+    { reviewDestinationParticipantId: 42 },
+    { reviewDestinationParticipantId: 'teams-onboarding', fallback: 'other' },
+  ])('rejects invalid account request configuration %j', (accountRequests) => {
+    expect(() => resolveOptions({ accountRequests: accountRequests as never })).toThrow(/accountRequests/);
+  });
+
+  it('validates the configuration even under an incompatible policy', () => {
+    expect(() => resolveOptions({
+      unknownUserPolicy: 'reject',
+      accountRequests: { reviewDestinationParticipantId: '' },
+    })).toThrow(/accountRequests\.reviewDestinationParticipantId/);
+  });
+});
+
+describe('resolveOptions provisioned user defaults', () => {
+  it('leaves the template undefined when omitted', () => {
+    expect(resolveOptions({}).provisionedUserDefaults).toBeUndefined();
+  });
+
+  it('preserves explicit contact restrictions and scoped tool policies', () => {
+    const provisionedUserDefaults = {
+      contacts: [],
+      tools: { communicate: { policy: 'auto' as const, scope: { to: { enum: ['helpdesk'] } } } },
+    };
+    expect(resolveOptions({ provisionedUserDefaults }).provisionedUserDefaults)
+      .toEqual(provisionedUserDefaults);
+  });
+
+  it('keeps own tool entries even when a tool name matches an object property', () => {
+    const tools = Object.create(null, {
+      communicate: { value: 'requires_approval', enumerable: true },
+      ['__proto__']: { value: 'auto', enumerable: true },
+    });
+    const resolved = resolveOptions({ provisionedUserDefaults: { tools } }).provisionedUserDefaults?.tools;
+    expect(resolved).toEqual({ communicate: 'requires_approval', ['__proto__']: 'auto' });
+    expect(Object.getPrototypeOf(resolved)).toBe(Object.prototype);
+  });
+
+  it('rejects an unsupported provisioning field', () => {
+    expect(() => resolveOptions({
+      provisionedUserDefaults: { operator: true } as never,
+    })).toThrow(/provisionedUserDefaults\.operator/);
+  });
+
+  it.each([
+    [null, /provisionedUserDefaults/],
+    [[], /provisionedUserDefaults/],
+    ['template', /provisionedUserDefaults/],
+    [{ groups: 'staff' }, /provisionedUserDefaults\.groups/],
+    [{ contacts: [''] }, /provisionedUserDefaults\.contacts/],
+    [{ contactGroups: [42] }, /provisionedUserDefaults\.contactGroups/],
+    [{ workspaceRoot: '  ' }, /provisionedUserDefaults\.workspaceRoot/],
+    [{ tools: [] }, /provisionedUserDefaults\.tools/],
+    [{ tools: { communicate: 'deny' } }, /provisionedUserDefaults\.tools\.communicate/],
+    [{ tools: { communicate: { policy: 'deny' } } }, /provisionedUserDefaults\.tools\.communicate/],
+    [{ tools: { communicate: { policy: 'auto', scope: [] } } }, /provisionedUserDefaults\.tools\.communicate/],
+  ])('rejects malformed defaults %j', (provisionedUserDefaults, message) => {
+    expect(() => resolveOptions({ provisionedUserDefaults: provisionedUserDefaults as never }))
+      .toThrow(message);
+  });
+
+  class Policy {
+    policy = 'auto';
+  }
+
+  it.each([
+    ['a Map template', new Map(), /provisionedUserDefaults/],
+    ['a Date template', new Date(0), /provisionedUserDefaults/],
+    ['a class instance template', new (class {})(), /provisionedUserDefaults/],
+    ['a Map of tools', { tools: new Map() }, /provisionedUserDefaults\.tools/],
+    ['a class instance policy', { tools: { communicate: new Policy() } }, /provisionedUserDefaults\.tools\.communicate/],
+    ['a Date scope', { tools: { communicate: { policy: 'auto', scope: new Date(0) } } }, /provisionedUserDefaults\.tools\.communicate\.scope/],
+  ])('rejects %s', (_name, provisionedUserDefaults, message) => {
+    expect(() => resolveOptions({ provisionedUserDefaults: provisionedUserDefaults as never }))
+      .toThrow(message);
+  });
+});
+
 describe('resolveOptions group chat options', () => {
   it('defaults group chats on with the default attribution template', () => {
     const options = resolveOptions({ stateDir: '/tmp/x' });

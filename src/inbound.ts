@@ -1,5 +1,6 @@
 // src/inbound.ts
 import type { ConnectorContext } from '@legion-collective/core';
+import type { AccountRequester } from './account-request-state.js';
 import type { CollectiveLike } from './directory.js';
 import { MessageActivityInput, TypingActivityInput, stripMentionsText, type IMessageActivity } from '@microsoft/teams.api';
 import { applyGroupPrefix } from './attribution.js';
@@ -7,6 +8,7 @@ import { handleCommand } from './commands.js';
 import { isAwaitingApproval } from './approvals.js';
 import { runCommunicate, type TeamsStreamer } from './communicate.js';
 import type { BotEntry } from './directory.js';
+import { describeError } from './errors.js';
 import {
   channelDisplayName,
   findTeamsActor,
@@ -21,6 +23,7 @@ import {
   type ResolvedGroup,
 } from './identity.js';
 import type { ResolvedOptions } from './options.js';
+import { provisionUser } from './provision.js';
 import { resolveReplyHint } from './reply-hint.js';
 import { sendText } from './render.js';
 import { unsupportedChatText } from './supported-types.js';
@@ -99,6 +102,10 @@ export interface InboundDeps {
   state: TeamsState;
   stateStore: StateStore;
   options: ResolvedOptions;
+  /** Render the opt-in account request form for an eligible unregistered DM. */
+  accountRequestPrompt?: (
+    requester: AccountRequester, suggestedName: string, code: string,
+  ) => IAdaptiveCard;
 }
 
 function upsertPersonalConversation(
@@ -184,28 +191,17 @@ async function autoProvision(
   }
 
   let provisioned;
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
   try {
-    provisioned = existing
-      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
-      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+    provisioned = await provisionUser(deps.ctx, deps.options, { id, name }, existing);
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     await reply('Provisioning approval is pending.');
     return;
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
     return;
   }
@@ -251,28 +247,17 @@ async function autoProvisionGroup(
   }
 
   let provisioned;
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
   try {
-    provisioned = existing
-      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
-      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+    provisioned = await provisionUser(deps.ctx, deps.options, { id, name }, existing);
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     await reply('Provisioning approval is pending.');
     return;
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
     return;
   }
@@ -319,28 +304,17 @@ async function autoProvisionChannel(
   }
 
   let provisioned;
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
   try {
-    provisioned = existing
-      ? await deps.ctx.callTool(deps.options.provisionerId, 'modify_user', { id, tools })
-      : await deps.ctx.callTool(deps.options.provisionerId, 'create_user', { id, name, tools });
+    provisioned = await provisionUser(deps.ctx, deps.options, { id, name }, existing);
   } catch (error) {
     await reply(`Provisioning failed: ${error instanceof Error ? error.message : String(error)}`);
     return;
   }
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     await reply('Provisioning approval is pending.');
     return;
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     await reply(`Provisioning failed: ${provisioned.result.error ?? provisioned.result.status}`);
     return;
   }
@@ -726,14 +700,32 @@ export async function handleInbound(
   });
 
   switch (outcome.kind) {
-    case 'pairing':
+    case 'pairing': {
       await deps.stateStore.save(deps.state);
-      await reply(
+      const text =
         `Not registered with Legion yet. Ask someone with the \`pair\` tool to run ` +
         `\`/pair ${outcome.code}\` (or \`/pair ${outcome.code} <participant-id>\`). ` +
-        `Your Teams ID: ${outcome.aadObjectId}.`,
-      );
+        `Your Teams ID: ${outcome.aadObjectId}.`;
+      const prompt = deps.accountRequestPrompt;
+      const conversationId = activity.conversation?.id?.trim();
+      const tenantId = activity.channelData?.tenant?.id?.trim();
+      if (prompt && conversationId && tenantId) {
+        try {
+          const card = prompt(
+            { appId: deps.bot.appId, tenantId, externalId: outcome.aadObjectId, conversationId },
+            activity.from?.name?.trim() || 'Teams user',
+            outcome.code,
+          );
+          await sendCard(card);
+          return;
+        } catch (error) {
+          // The code-only text remains a usable fallback when the card cannot post.
+          console.error('Teams account request prompt failed', describeError(error));
+        }
+      }
+      await reply(text);
       return;
+    }
 
     case 'reject':
       await reply(

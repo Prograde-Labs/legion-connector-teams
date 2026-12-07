@@ -1,4 +1,5 @@
 import type { DetailLevel } from '@legion-collective/types';
+import { resolveProvisionedUserDefaults, type ProvisionedUserDefaults } from './provision-defaults.js';
 
 export type TeamsTransport = 'http' | 'socket';
 export type UnknownUserPolicy = 'pairing' | 'reject' | 'auto-provision' | 'fallback';
@@ -9,6 +10,10 @@ const TEAM_TOOL_NAMES: readonly TeamsToolName[] = ['cards', 'reactions', 'list']
 export interface CompactionOptions {
   agentId: string;
   instruction?: string;
+}
+
+interface AccountRequestOptions {
+  reviewDestinationParticipantId: string;
 }
 
 export interface TeamsConnectorOptions {
@@ -22,6 +27,8 @@ export interface TeamsConnectorOptions {
   unknownUserPolicy?: UnknownUserPolicy;
   fallbackUserId?: string;
   provisionerId?: string;
+  provisionedUserDefaults?: ProvisionedUserDefaults;
+  accountRequests?: AccountRequestOptions;
   pairingParticipantId?: string;
   pairingTtlSeconds?: number;
   maxDetail?: DetailLevel;
@@ -55,6 +62,8 @@ export interface ResolvedOptions {
   unknownUserPolicy: UnknownUserPolicy;
   fallbackUserId?: string;
   provisionerId: string;
+  provisionedUserDefaults?: ProvisionedUserDefaults;
+  accountRequests?: AccountRequestOptions;
   pairingParticipantId?: string;
   pairingTtlSeconds: number;
   maxDetail: DetailLevel;
@@ -125,8 +134,29 @@ function resolveCompaction(
   };
 }
 
+function resolveAccountRequests(value: TeamsConnectorOptions['accountRequests']): AccountRequestOptions | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new Error('accountRequests must be an object');
+  }
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new Error('accountRequests must be an object');
+  }
+  if (Reflect.ownKeys(value).some((key) => key !== 'reviewDestinationParticipantId')) {
+    throw new Error('accountRequests only supports reviewDestinationParticipantId');
+  }
+  const { reviewDestinationParticipantId } = { ...value };
+  if (typeof reviewDestinationParticipantId !== 'string' || !reviewDestinationParticipantId.trim()) {
+    throw new Error('accountRequests.reviewDestinationParticipantId must be a non-empty string');
+  }
+  return { reviewDestinationParticipantId: reviewDestinationParticipantId.trim() };
+}
+
 export function resolveOptions(options: TeamsConnectorOptions): ResolvedOptions {
   const workspace = process.env.LEGION_WORKSPACE ?? process.cwd();
+  const unknownUserPolicy = options.unknownUserPolicy ?? 'pairing';
+  const accountRequests = resolveAccountRequests(options.accountRequests);
   const groupSenderPrefix = options.groupSenderPrefix === undefined
     ? '[{name}]: {message}'
     : options.groupSenderPrefix;
@@ -153,9 +183,11 @@ export function resolveOptions(options: TeamsConnectorOptions): ResolvedOptions 
     stateDir: options.stateDir ?? `${workspace}/.legion/connectors/teams`,
     rescanIntervalMs: options.rescanIntervalMs ?? 60_000,
     socketGeos: options.socketGeos ?? ['amer', 'emea', 'apac'],
-    unknownUserPolicy: options.unknownUserPolicy ?? 'pairing',
+    unknownUserPolicy,
     fallbackUserId: options.fallbackUserId,
     provisionerId: options.provisionerId ?? 'operator',
+    provisionedUserDefaults: resolveProvisionedUserDefaults(options.provisionedUserDefaults),
+    accountRequests: unknownUserPolicy === 'pairing' ? accountRequests : undefined,
     pairingParticipantId: options.pairingParticipantId,
     pairingTtlSeconds: options.pairingTtlSeconds ?? 600,
     maxDetail: options.maxDetail ?? 'standard',

@@ -1,9 +1,10 @@
 // src/provision.ts
 import type { ConnectorContext, ToolResult } from '@legion-collective/core';
 import { isAwaitingApproval } from './approvals.js';
-import type { CollectiveLike } from './directory.js';
+import type { CollectiveLike, DirectoryParticipant } from './directory.js';
 import { hash6, provisionedChannelId, provisionedGroupId, provisionedUserId } from './identity.js';
 import type { ResolvedOptions } from './options.js';
+import { provisionedUserSettings } from './provision-defaults.js';
 import type { PendingPair } from './state.js';
 
 export interface PendingParticipant {
@@ -39,6 +40,27 @@ export function pendingParticipant(pending: PendingPair): PendingParticipant {
   };
 }
 
+/** Apply provisioning after the caller has checked for participant ID collisions. */
+export async function provisionUser(
+  ctx: ConnectorContext,
+  options: ResolvedOptions,
+  { id, name }: PendingParticipant,
+  existing: DirectoryParticipant | undefined,
+): Promise<{ result: ToolResult } | undefined> {
+  const defaults = options.provisionedUserDefaults;
+  if (!existing) {
+    return ctx.callTool(options.provisionerId, 'create_user', {
+      id, name, ...provisionedUserSettings(defaults),
+    });
+  }
+  if (defaults === undefined) {
+    return ctx.callTool(options.provisionerId, 'modify_user', {
+      id, tools: { ...existing.tools, ...provisionedUserSettings().tools },
+    });
+  }
+  return undefined;
+}
+
 export interface EnsureParticipantResult {
   ok: boolean;
   participantId: string;
@@ -49,7 +71,7 @@ export interface EnsureParticipantResult {
 }
 
 /**
- * Create (or refresh) the participant for a pending identity so `/pair <code>`
+ * Prepare the participant for a pending identity so `/pair <code>`
  * can succeed without an explicit participant ID. Uses the connector's
  * provisioner, matching auto-provisioning.
  */
@@ -75,21 +97,9 @@ export async function ensurePendingParticipant(args: {
     };
   }
 
-  const tools = {
-    ...existing?.tools,
-    communicate: 'auto',
-    approval_response: 'auto',
-    list_conversations: 'auto',
-    get_conversation: 'auto',
-    query_usage: 'auto',
-    compact_conversation: 'auto',
-  };
-
-  let provisioned: { result: ToolResult };
+  let provisioned;
   try {
-    provisioned = existing
-      ? await args.ctx.callTool(args.options.provisionerId, 'modify_user', { id, tools })
-      : await args.ctx.callTool(args.options.provisionerId, 'create_user', { id, name, tools });
+    provisioned = await provisionUser(args.ctx, args.options, { id, name }, existing);
   } catch (error) {
     return {
       ok: false,
@@ -100,10 +110,10 @@ export async function ensurePendingParticipant(args: {
     };
   }
 
-  if (isAwaitingApproval(provisioned.result)) {
+  if (provisioned && isAwaitingApproval(provisioned.result)) {
     return { ok: false, participantId: id, name, created: !existing, awaitingApproval: true };
   }
-  if (provisioned.result.status !== 'success') {
+  if (provisioned && provisioned.result.status !== 'success') {
     return {
       ok: false,
       participantId: id,

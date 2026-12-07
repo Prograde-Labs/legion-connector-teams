@@ -43,6 +43,57 @@ Use `scripts/provision-teams-bot.mjs` for each participant or `scripts/provision
 
 The generated Teams app manifest is version `1.2.0` and advertises the `/new`, `/switch`, `/compact`, `/context`, `/whoami`, `/pair`, and `/help` commands. It includes `personal`, `groupChat`, and `team` scopes and no RSC permissions. Updating an existing install requires uploading the new package (or updating the app) in Teams; the command list and `team` scope are not picked up from a bot restart alone.
 
+## Account requests
+
+`accountRequests` lets an unpaired user request an account from a personal chat and a reviewer approve or decline it from an Adaptive Card. It applies only under `unknownUserPolicy: "pairing"`; without the option the connector keeps the code-only prompt. Configure exactly one destination participant:
+
+```json
+{
+  "unknownUserPolicy": "pairing",
+  "accountRequests": { "reviewDestinationParticipantId": "teams-onboarding" }
+}
+```
+
+The destination can be a paired Teams user (1:1 chat), a group chat, or a standard channel. The connector sends through the bot that received the request, so that bot must be installed for a personal destination, present in the group, or installed in the channel's team. Channels also need `channels: true`, a registered channel participant, and a recorded standard-channel thread from a threaded @mention/reply; a top-level @mention alone does not create that record. A manually paired channel identity alone is rejected. Private and shared channels are rejected, and group or channel review cards are visible to their members.
+
+Reviewer grants live in the reviewer participant's `tools` map, not in connector options:
+
+```json
+{
+  "tools": {
+    "teams__review_account_request": "auto",
+    "create_user": "auto",
+    "pair": "auto"
+  }
+}
+```
+
+Decline needs only the review tool; approve also needs `create_user` and `pair`, all run as the clicking reviewer. Each policy must be `auto` (optionally scoped); `requires_approval` or a missing grant refuses the click without executing the action. The review tool is registered whenever account requests are active, even if `tools` disables the connector's card tools.
+
+Operational notes:
+
+- Requests live in the connector state (v3). Preserve and back it up with the rest of the state directory. An older v3 file without account requests loads with none.
+- Approval reserves `teams-request-<request-id>` before `create_user` and records creation before `pair`. The recorded review card offers **Retry pairing** for `reserved`, `creating`, and `created` using saved settings. If a restart leaves a request in `creating` and the retry requires operator attention, read `accountRequests.<request-id>` in `<stateDir>/state.json`; its `creation.id` is `teams-request-<request-id>`. Verify that participant's name and settings match `creation` and that it is an active user. Then, as an authorized operator, use Legion's `pair` tool to link that exact participant to the requester's `teams` identity from the request. Have the reviewer click Retry pairing; the request should reconcile to `approved` without another `create_user` or `pair` call. Do not substitute another ID.
+- If the requester's Teams identity is already linked to a different participant, leave that competing link untouched; the next approval or Retry pairing closes the request as `already-paired`. If the reserved `teams-request-<request-id>` participant is then an orphan, verify it is not the competing owner and has no other identities, then retire or remove it through normal Legion participant management. Do not unpair or repoint the competing identity link.
+- A reserved-ID collision refuses approval for operator attention and may mark the request `blocked`; the connector will not retry it. Resolve the conflicting participant and the request state before expecting further decisions.
+- Pending requests expire after 7 days and final outcomes are retained for 7 days. Open partial approvals do not expire. An `already-paired` record with saved creation details is retained while the reserved participant exists, even if retired; removal allows normal pruning 7 days after resolution.
+- **Retry delivery** in the requester's original DM resends the current review card for a `pending`, `reserved`, `creating`, or `created` request with no trusted receipt. This includes receipts dropped as invalid on reload. The replacement uses the same request and records a new receipt; other copies cannot accept decisions. An unpaired requester can send another message in the original DM to get the current status card. Blocked and closed requests cannot be resent.
+- Card-update failures post a read-only follow-up. If the recorded review card is still available, use it for any further review attempt. Update failures are logged as `[teams] account review: card update failed` or `[teams] account request delivery: card update failed` (the `... failure: card update failed` variants are similar) and do not include a request ID. Request-scoped decision and delivery errors use `[teams] Account request <id>: ...` instead.
+- Live verification: from an unpaired test user DM, submit a request and review it once to a paired user, once to a group chat with the bot present, and once to a standard channel with the bot installed. Confirm prefilled values, persisted participant settings and Teams link, a decline, an unpaired or unprivileged click, an unavailable destination with retry, and removing then restoring the reviewer's `pair` grant before Retry pairing. Confirm the requester's DM receives the outcome and the shared card loses its inputs after the decision.
+
+### Local account-request smoke test
+
+`scripts/smoke-account-requests.mjs` drives a synthetic unpaired user through the prompt card, submission, review, approval or decline, and verifies the persisted request, review receipt, created participant, Teams link, and configured defaults. It posts to the connector's local HTTP inbound endpoint, so run Legion with `"transport": "http"` and `DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS=true` for the test, and give the reviewer the grants above. Restore `"transport": "socket"` afterwards if the instance normally uses Socket Mode.
+
+```bash
+LEGION_TEAMS_SMOKE_WORKSPACE=/path/to/legion-workspace \
+LEGION_TEAMS_SMOKE_CONVERSATION_ID='<personal-conversation-id>' \
+LEGION_TEAMS_SMOKE_REVIEWER_AAD='<reviewer-aad-object-id>' \
+node scripts/smoke-account-requests.mjs
+```
+
+`LEGION_TEAMS_SMOKE_BASE` defaults to `http://127.0.0.1:3978`; `LEGION_TEAMS_SMOKE_PARTICIPANT` defaults to `assistant`. Set `SMOKE_DECISION=decline` to exercise the decline path. If `LEGION_TEAMS_SMOKE_LOG` points at the Legion log and the runtime logs SDK sends as `[teams-send]`, the script also verifies the prompt and review card sends; otherwise it submits without a prompt-card activity ID. The script creates a synthetic requester and a `teams-request-<id>` participant; remove them after the run if the workspace is shared.
+
 ## Operations and troubleshooting
 
 - Watch for `[legion] external connector 'teams' started` in Legion logs. This only confirms connector startup, not that each bot is usable.

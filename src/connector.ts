@@ -10,6 +10,10 @@ import type {
 import { MessageActivityInput } from '@microsoft/teams.api';
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
 import { handleApprovalAction, sendResumed, type ResumedItem } from './approvals.js';
+import {
+  buildAccountRequestActions,
+  type AccountRequestActions,
+} from './account-request-actions.js';
 import { BotPool, defaultAppFactory, type CardInvokeResponse, type TeamsAppFactory } from './bot-pool.js';
 import {
   bindConversation,
@@ -73,6 +77,7 @@ export class TeamsConnector implements Connector {
   private store?: StateStore;
   private state?: TeamsState;
   private pool?: BotPool;
+  private accountActions?: AccountRequestActions;
   private rescan?: NodeJS.Timeout;
   private stopping = false;
   private inFlight?: Promise<void>;
@@ -121,6 +126,17 @@ export class TeamsConnector implements Connector {
       onApproval: (bot, context, decision) => this.onApproval(bot, context, decision),
       onToolAction: (bot, context) => this.onToolAction(bot, context),
       onConversationAction: (bot, context) => this.onConversationAction(bot, context),
+      onAccountRequest: (bot, context) => this.onAccountRequest(bot, context),
+      onAccountRequestRetry: (bot, context) => this.onAccountRequestRetry(bot, context),
+      onAccountReview: (bot, context) => this.onAccountReview(bot, context),
+    });
+    this.accountActions = buildAccountRequestActions({
+      ctx,
+      state: this.state,
+      store: this.store,
+      pool: this.pool,
+      options: this.options,
+      collective: this.deps.collective,
     });
     await this.pool.start(directory.bots);
 
@@ -163,6 +179,9 @@ export class TeamsConnector implements Connector {
         state,
         stateStore: store,
         options: this.options,
+        ...(this.accountActions?.prompt === undefined
+          ? {}
+          : { accountRequestPrompt: this.accountActions.prompt }),
       },
       context,
     ));
@@ -645,6 +664,30 @@ export class TeamsConnector implements Connector {
     return cardResponse(runningCard('switch'));
   }
 
+  private async onAccountRequest(
+    bot: BotEntry,
+    context: TeamsContextLike,
+  ): Promise<CardInvokeResponse> {
+    if (!this.accountActions) return messageResponse('Account requests are not enabled for this bot.');
+    return this.accountActions.onSubmit(bot, context);
+  }
+
+  private async onAccountRequestRetry(
+    bot: BotEntry,
+    context: TeamsContextLike,
+  ): Promise<CardInvokeResponse> {
+    if (!this.accountActions) return messageResponse('Account requests are not enabled for this bot.');
+    return this.accountActions.onRetryDelivery(bot, context);
+  }
+
+  private async onAccountReview(
+    bot: BotEntry,
+    context: TeamsContextLike,
+  ): Promise<CardInvokeResponse> {
+    if (!this.accountActions) return messageResponse('Account requests are not enabled for this bot.');
+    return this.accountActions.onReview(bot, context);
+  }
+
   async deliver(message: {
     id: string;
     conversationId: string;
@@ -672,13 +715,17 @@ export class TeamsConnector implements Connector {
 
   tools(): AnyTool[] {
     if (!this.pool || !this.state || !this.store) return [];
-    return buildTeamsTools({
+    const tools: AnyTool[] = buildTeamsTools({
       collective: this.deps.collective,
       pool: this.pool,
       state: this.state,
       store: this.store,
       options: this.options,
     });
+    // The review tool is available whenever account requests are enabled,
+    // independent of the generic `tools` feature selector.
+    if (this.accountActions?.reviewTool) tools.push(this.accountActions.reviewTool);
+    return tools;
   }
 
   async stop(): Promise<void> {
@@ -687,6 +734,7 @@ export class TeamsConnector implements Connector {
     // Rebuild handles and logs failures before this promise settles.
     await this.inFlight;
     await this.pool?.stop();
+    this.accountActions = undefined;
     this.ctx = undefined;
   }
 }

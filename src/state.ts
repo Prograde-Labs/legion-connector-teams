@@ -1,5 +1,6 @@
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { normalizeAccountRequests, type AccountRequest } from './account-request-state.js';
 
 export type ConversationType = 'personal' | 'groupChat' | 'channel';
 
@@ -52,6 +53,7 @@ export interface TeamsState {
   legionConversationTargets: Record<string, string>;
   messages: Record<string, MessageRecord>;
   legionMessages: Record<string, string>;
+  accountRequests: Record<string, AccountRequest>;
 }
 
 export function emptyState(): TeamsState {
@@ -63,6 +65,7 @@ export function emptyState(): TeamsState {
     legionConversationTargets: {},
     messages: {},
     legionMessages: {},
+    accountRequests: {},
   };
 }
 
@@ -124,7 +127,9 @@ function isV2(value: unknown): value is V2State {
   );
 }
 
-function isV3(value: unknown): value is TeamsState {
+type StoredV3 = Omit<TeamsState, 'accountRequests'> & { accountRequests?: unknown };
+
+function isV3(value: unknown): value is StoredV3 {
   return (
     isPlainObject(value) &&
     value.version === 3 &&
@@ -173,6 +178,7 @@ function migrateV1(v1: V1State): TeamsState {
     legionConversationTargets: {},
     messages: {},
     legionMessages: {},
+    accountRequests: {},
   };
 }
 
@@ -185,10 +191,11 @@ function migrateV2(v2: V2State): TeamsState {
     legionConversationTargets: v2.legionConversationTargets ?? {},
     messages: {},
     legionMessages: {},
+    accountRequests: {},
   };
 }
 
-function normalizeV3(parsed: TeamsState): TeamsState {
+function normalizeV3(parsed: StoredV3): TeamsState {
   return {
     version: 3,
     conversations: parsed.conversations ?? {},
@@ -197,6 +204,7 @@ function normalizeV3(parsed: TeamsState): TeamsState {
     legionConversationTargets: parsed.legionConversationTargets ?? {},
     messages: parsed.messages ?? {},
     legionMessages: parsed.legionMessages ?? {},
+    accountRequests: normalizeAccountRequests(parsed.accountRequests),
   };
 }
 
@@ -241,9 +249,14 @@ export class StateStore {
   private async write(state: TeamsState): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     const tmp = `${this.file}.${process.pid}.${tempCounter++}.tmp`;
-    await writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
-    await rename(tmp, this.file);
-    await chmod(this.file, 0o600);
+    try {
+      await writeFile(tmp, JSON.stringify(state, null, 2), { encoding: 'utf8', mode: 0o600 });
+      await chmod(tmp, 0o600);
+      await rename(tmp, this.file);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined);
+      throw error;
+    }
   }
 
   private async backup(): Promise<void> {

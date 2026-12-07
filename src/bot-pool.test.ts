@@ -63,6 +63,15 @@ const handlers: AppHandlers = {
   onConversationAction: async () => ({ status: 200, body: {
     statusCode: 200, type: 'application/vnd.microsoft.activity.message', value: 'Switch recorded.',
   } }),
+  onAccountRequest: async () => ({ status: 200, body: {
+    statusCode: 200, type: 'application/vnd.microsoft.activity.message', value: 'Account request recorded.',
+  } }),
+  onAccountRequestRetry: async () => ({ status: 200, body: {
+    statusCode: 200, type: 'application/vnd.microsoft.activity.message', value: 'Account retry recorded.',
+  } }),
+  onAccountReview: async () => ({ status: 200, body: {
+    statusCode: 200, type: 'application/vnd.microsoft.activity.message', value: 'Account review recorded.',
+  } }),
 };
 
 describe('BotPool', () => {
@@ -131,6 +140,36 @@ describe('BotPool', () => {
         },
       });
       expect(onConversationAction).toHaveBeenCalledWith(entry, context);
+    } finally {
+      on.mockRestore();
+    }
+  });
+  it.each([
+    ['card.action.account-request', 'onAccountRequest', 'Account request recorded.'],
+    ['card.action.account-request-retry', 'onAccountRequestRetry', 'Account retry recorded.'],
+    ['card.action.account-review', 'onAccountReview', 'Account review recorded.'],
+  ] as const)('returns the invoke response from the SDK %s callback', async (event, handler, value) => {
+    const on = vi.spyOn(App.prototype, 'on');
+    const entry = bot('assistant', 'app');
+    const callbackHandler = vi.fn(handlers[handler]);
+    try {
+      defaultAppFactory(
+        entry,
+        { ...handlers, [handler]: callbackHandler },
+        { kind: 'http', expressApp: express() },
+      );
+      const callback = on.mock.calls.find(([name]) => name === event)?.[1];
+      expect(callback).toBeDefined();
+      const context = { activity: {} } as never;
+      expect(await callback!(context)).toEqual({
+        status: 200,
+        body: {
+          statusCode: 200,
+          type: 'application/vnd.microsoft.activity.message',
+          value,
+        },
+      });
+      expect(callbackHandler).toHaveBeenCalledWith(entry, context);
     } finally {
       on.mockRestore();
     }

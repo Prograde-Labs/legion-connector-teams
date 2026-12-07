@@ -84,6 +84,42 @@ describe('resolveCallerBot', () => {
 });
 
 describe('resolveConversationTarget', () => {
+  it.each([
+    { externalId: 'different-user' },
+    { externalId: undefined },
+    { tenantId: 'different-tenant' },
+    { conversationType: 'groupChat' as const },
+    { conversationId: '  ' },
+  ])('rejects a stored personal route that cannot prove its destination: %j', async (override) => {
+    const { deps, app, create } = setup({
+      conversations: {
+        'app:alice': {
+          conversationId: 'conv-1', conversationType: 'personal', externalId: 'aad-1', tenantId: 'tenant-1',
+          updatedAt: '2026-01-01T00:00:00.000Z', ...override,
+        },
+      },
+    });
+    const args = { participantId: 'alice', exact: { tenantId: 'tenant-1' } };
+    expect(await resolveConversationTarget(deps, 'app', app, args)).toMatchObject({ ok: false });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('uses a stored personal route for the paired identity even without a recorded tenant', async () => {
+    const { deps, app, create } = setup({
+      conversations: {
+        'app:alice': {
+          conversationId: 'conv-1', conversationType: 'personal', externalId: 'aad-1',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    });
+    const args = { participantId: 'alice', exact: { tenantId: 'tenant-1' } };
+    expect(await resolveConversationTarget(deps, 'app', app, args)).toMatchObject({
+      ok: true, value: { conversationId: 'conv-1', conversationType: 'personal' },
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('uses a stored personal conversation', async () => {
     const { deps, app } = setup({
       conversations: {

@@ -7,6 +7,25 @@ import { rememberPendingPair } from './pairing.js';
 import type { ConnectorContext } from '@legion-collective/core';
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
 
+const provisionedUserDefaults = {
+  groups: ['teams-users'],
+  contacts: [],
+  contactGroups: ['assistants'],
+  workspaceRoot: 'teams',
+  tools: {
+    communicate: { policy: 'auto' as const, scope: { to: { enum: ['helpdesk'] } } },
+    compact_conversation: 'requires_approval' as const,
+  },
+};
+const baseUserTools = {
+  communicate: 'auto',
+  approval_response: 'auto',
+  list_conversations: 'auto',
+  get_conversation: 'auto',
+  query_usage: 'auto',
+  compact_conversation: 'auto',
+};
+
 function deps(text: string, overrides: Record<string, unknown> = {}) {
   const sent: string[] = [];
   const cards: IAdaptiveCard[] = [];
@@ -79,11 +98,14 @@ describe('commands', () => {
     expect(sent[0]).toMatch(/new conversation/i);
   });
 
-  it('pairs with a valid code via the core pair tool', async () => {
-    const { deps: d, callTool, sent } = deps('/pair ABCDEF bob');
+  it('pairs an explicit target without creating or modifying a user when a template is configured', async () => {
+    const { deps: d, callTool, sent } = deps('/pair ABCDEF bob', {
+      options: resolveOptions({ provisionedUserDefaults }),
+    });
     rememberPendingPair(d.state, { appId: 'app', connector: 'teams', externalId: 'aad-9' }, 600);
     const code = Object.keys(d.state.pendingPairs)[0];
     await handleCommand({ ...d, text: `/pair ${code} bob` });
+    expect(callTool).toHaveBeenCalledOnce();
     expect(callTool).toHaveBeenCalledWith('alice', 'pair', {
       participantId: 'bob',
       connector: 'teams',
@@ -93,8 +115,20 @@ describe('commands', () => {
     expect(d.state.pendingPairs[code]).toBeUndefined();
   });
 
-  it('creates a participant when /pair has only a code', async () => {
-    const { deps: d, callTool, sent } = deps('/pair');
+  it.each([
+    { template: 'omitted', defaults: undefined, settings: { tools: baseUserTools } },
+    {
+      template: 'configured',
+      defaults: provisionedUserDefaults,
+      settings: {
+        ...provisionedUserDefaults,
+        tools: { ...baseUserTools, ...provisionedUserDefaults.tools },
+      },
+    },
+  ])('creates a participant for code-only /pair with the template $template', async ({ defaults, settings }) => {
+    const { deps: d, callTool, sent } = deps('/pair', {
+      options: resolveOptions({ provisionedUserDefaults: defaults }),
+    });
     const code = rememberPendingPair(
       d.state,
       { appId: 'app', connector: 'teams', externalId: 'aad-9', name: 'Alice', displayName: 'Alice' },
@@ -105,7 +139,7 @@ describe('commands', () => {
     expect(callTool).toHaveBeenCalledWith('operator', 'create_user', {
       id: createdId,
       name: 'Alice',
-      tools: expect.objectContaining({ communicate: 'auto', approval_response: 'auto' }),
+      ...settings,
     });
     expect(callTool).toHaveBeenCalledWith('alice', 'pair', {
       participantId: createdId,
@@ -113,6 +147,29 @@ describe('commands', () => {
       externalId: 'aad-9',
     });
     expect(sent[0]).toMatch(/Paired teams-alice-.* with Teams identity aad-9\. Created the participant\./);
+    expect(d.state.pendingPairs[code]).toBeUndefined();
+  });
+
+  it('pairs an existing participant for code-only /pair without refreshing configured defaults', async () => {
+    const { deps: d, collective, callTool, sent } = deps('/pair', {
+      options: resolveOptions({ provisionedUserDefaults }),
+    });
+    const code = rememberPendingPair(
+      d.state,
+      { appId: 'app', connector: 'teams', externalId: 'aad-9', name: 'Alice', displayName: 'Alice' },
+      600,
+    );
+    const get = vi.fn((id: string) => ({
+      id, type: 'user', status: 'active', tools: { communicate: 'requires_approval' },
+    }));
+    await handleCommand({ ...d, collective: { ...collective, get }, text: `/pair ${code}` });
+    expect(callTool).toHaveBeenCalledOnce();
+    expect(callTool).toHaveBeenCalledWith('alice', 'pair', {
+      participantId: expect.stringMatching(/^teams-alice-/),
+      connector: 'teams',
+      externalId: 'aad-9',
+    });
+    expect(sent[0]).toMatch(/^Paired teams-alice-.* with Teams identity aad-9\.$/);
     expect(d.state.pendingPairs[code]).toBeUndefined();
   });
 

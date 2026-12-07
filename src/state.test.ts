@@ -56,12 +56,102 @@ describe('StateStore', () => {
     await expect(store.load()).resolves.toEqual(state);
   });
 
+  it('loads legacy v3 without losing any existing maps', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    const legacy = {
+      version: 3,
+      conversations: { 'app:alice': {
+        conversationId: 'dm', conversationType: 'personal', updatedAt: '2026-12-01T00:00:00.000Z',
+      } },
+      pendingPairs: { CODE: {
+        appId: 'app', connector: 'teams', externalId: 'alice', expiresAt: '2026-12-02T00:00:00.000Z',
+      } },
+      legionConversations: { 'app:alice': 'thread' },
+      legionConversationTargets: { thread: 'app:alice' },
+      messages: { 'app:act': {
+        appId: 'app', conversationId: 'dm', activityId: 'act', direction: 'inbound',
+        legionMessageId: 'msg', createdAt: '2026-12-01T00:00:00.000Z',
+      } },
+      legionMessages: { msg: 'app:act' },
+    };
+    await writeFile(join(dir, 'state.json'), JSON.stringify(legacy));
+    await expect(new StateStore(dir).load()).resolves.toEqual({ ...legacy, accountRequests: {} });
+  });
+
+  it('loads valid account requests and drops malformed entries independently', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    const store = new StateStore(dir);
+    const pending = {
+      id: 'pending',
+      requester: { appId: 'app', tenantId: 'tenant', externalId: 'alex', conversationId: 'dm' },
+      name: 'Alex',
+      note: 'Ops',
+      status: 'pending',
+      createdAt: '2026-12-01T00:00:00.000Z',
+    };
+    const created = {
+      ...pending,
+      id: 'created',
+      status: 'created',
+      creation: { id: 'teams-request-created', name: 'Alex A', settings: { contacts: [] } },
+    };
+    const blocked = {
+      ...created,
+      id: 'blocked',
+      status: 'blocked',
+      creation: { ...created.creation, id: 'teams-request-blocked' },
+    };
+    const reserved = {
+      ...created,
+      id: 'reserved',
+      status: 'reserved',
+      creation: { ...created.creation, id: 'teams-request-reserved' },
+    };
+    const state = {
+      ...emptyState(),
+      legionConversations: { 'app:alex': 'thread' },
+      accountRequests: {
+        pending,
+        created,
+        blocked,
+        reserved,
+        nullEntry: null,
+        wrongKey: pending,
+        badRoute: { ...pending, id: 'badRoute', requester: { externalId: 'alex' } },
+        badStatus: { ...pending, id: 'badStatus', status: 'approved-soon' },
+        badDate: { ...pending, id: 'badDate', createdAt: 'tomorrow' },
+        noCreation: { ...pending, id: 'noCreation', status: 'creating' },
+        badTarget: { ...created, id: 'badTarget' },
+        badSettings: { ...created, id: 'badSettings', creation: {
+          id: 'teams-request-badSettings', name: 'Alex A', settings: { contacts: 'all' },
+        } },
+        incompleteFinal: { ...pending, id: 'incompleteFinal', status: 'declined' },
+      },
+    };
+    await writeFile(join(dir, 'state.json'), JSON.stringify(state));
+    await expect(store.load()).resolves.toEqual({ ...state, accountRequests: { pending, created, blocked, reserved } });
+  });
+
+  it('preserves existing maps when the account request map is malformed', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    const state = { ...emptyState(), legionMessages: { msg: 'app:act' }, accountRequests: [] };
+    await writeFile(join(dir, 'state.json'), JSON.stringify(state));
+    await expect(new StateStore(dir).load()).resolves.toEqual({ ...state, accountRequests: {} });
+  });
+
   it('writes the file with mode 0600', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
     const store = new StateStore(dir);
     await store.save(emptyState());
     const mode = (await stat(join(dir, 'state.json'))).mode & 0o777;
     expect(mode).toBe(0o600);
+  });
+
+  it('cleans up the temporary file after a failed rename and reports the rename error', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'teams-state-'));
+    await mkdir(join(dir, 'state.json'));
+    await expect(new StateStore(dir).save(emptyState())).rejects.toMatchObject({ code: 'EISDIR' });
+    expect(await readdir(dir)).toEqual(['state.json']);
   });
 
   it('serializes overlapping saves', async () => {
@@ -125,6 +215,7 @@ describe('StateStore', () => {
       legionConversationTargets: {},
       messages: {},
       legionMessages: {},
+      accountRequests: {},
     });
   });
 
@@ -176,6 +267,7 @@ describe('StateStore', () => {
       legionConversationTargets: {},
       messages: {},
       legionMessages: {},
+      accountRequests: {},
     });
   });
 
@@ -225,6 +317,7 @@ describe('StateStore', () => {
       legionConversationTargets: { 'thread-1': 'app:alice' },
       messages: {},
       legionMessages: {},
+      accountRequests: {},
     });
   });
 
