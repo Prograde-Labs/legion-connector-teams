@@ -1820,6 +1820,115 @@ describe('TeamsConnector account requests', () => {
     } finally { await s.connector.stop(); }
   });
 
+  it.each([
+    ['unlinked', []],
+    ['mismatched', [{ connector: 'teams', externalId: 'aad-someone-else' }]],
+  ] as const)(
+    'fails an uncertain creating retry safely when the reserved participant is %s',
+    async (kind, identities) => {
+      const s = await accountSetup();
+      const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const creation = {
+          id: `teams-request-${accountRequestId}`,
+          name: 'Saved Taylor',
+          settings: { workspaceRoot: 'teams' },
+        };
+        s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery, {
+          status: 'creating',
+          creation,
+        });
+        s.participants.push({
+          id: creation.id,
+          name: kind === 'mismatched' ? 'Different Taylor' : creation.name,
+          type: 'user', tools: {}, status: 'active',
+          identities: identities.map((identity) => ({ ...identity })),
+        });
+
+        await s.handlers.onAccountReview(s.entry, {
+          send: vi.fn(),
+          activity: reviewActivity(personalDelivery, {
+            requestId: accountRequestId, action: 'approve',
+          }),
+        } as never);
+
+        await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+        expect(s.state.accountRequests[accountRequestId].status).toBe('creating');
+        const card = JSON.stringify(s.updates.at(-1)!.activity);
+        expect(card).toContain('Account creation in progress');
+        expect(card).toContain('Retry pairing');
+        expect(card).toContain(`"requestId":"${accountRequestId}"`);
+        expect(card).toContain('"action":"approve"');
+        expect(card).not.toContain('Input.Text');
+        expect(log).toHaveBeenCalledWith(
+          expect.stringContaining('review failed'), expect.stringMatching(/operator/i),
+        );
+        expect(s.toolCalls.filter(
+          (call) => call.tool === 'create_user' || call.tool === 'pair',
+        )).toEqual([]);
+      } finally {
+        log.mockRestore();
+        await s.connector.stop();
+      }
+    },
+  );
+
+  it('reconciles a creating retry after an operator manually pairs the reserved participant', async () => {
+    const s = await accountSetup();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const creation = {
+        id: `teams-request-${accountRequestId}`,
+        name: 'Saved Taylor',
+        settings: { workspaceRoot: 'teams' },
+      };
+      s.state.accountRequests[accountRequestId] = accountRequest(personalDelivery, {
+        status: 'creating',
+        creation,
+      });
+      const target = {
+        id: creation.id, name: creation.name, type: 'user', tools: {}, status: 'active',
+        identities: [] as Array<{ connector: string; externalId: string }>,
+      };
+      s.participants.push(target);
+
+      // Before manual pairing the retry fails for operator attention.
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(),
+        activity: reviewActivity(personalDelivery, {
+          requestId: accountRequestId, action: 'approve',
+        }),
+      } as never);
+      await vi.waitFor(() => expect(s.updates.length).toBeGreaterThan(0));
+      expect(s.state.accountRequests[accountRequestId].status).toBe('creating');
+      const retryCard = JSON.stringify(s.updates.at(-1)!.activity);
+      expect(retryCard).toContain('Account creation in progress');
+      expect(retryCard).toContain('Retry pairing');
+      expect(retryCard).not.toContain('Input.Text');
+
+      // The operator verifies and links the exact reserved participant, then
+      // the reviewer retries without any editable card inputs.
+      target.identities = [{ connector: 'teams', externalId: requester.externalId }];
+      await s.handlers.onAccountReview(s.entry, {
+        send: vi.fn(),
+        activity: reviewActivity(personalDelivery, {
+          requestId: accountRequestId, action: 'approve',
+        }),
+      } as never);
+
+      await vi.waitFor(() => expect(s.state.accountRequests[accountRequestId].status).toBe('approved'));
+      await vi.waitFor(() => expect(s.sent.length).toBeGreaterThan(0));
+      const card = JSON.stringify(s.updates.at(-1)!.activity);
+      expect(card).toContain('Account request approved');
+      expect(card).not.toContain('Input.Text');
+      expect(s.toolCalls.filter((call) => call.tool === 'create_user')).toHaveLength(0);
+      expect(s.toolCalls.filter((call) => call.tool === 'pair')).toHaveLength(0);
+    } finally {
+      log.mockRestore();
+      await s.connector.stop();
+    }
+  });
+
   it('rejects an unpaired or retired actor without calling the review tool', async () => {
     const s = await accountSetup();
     try {

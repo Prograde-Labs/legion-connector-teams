@@ -137,7 +137,7 @@ function requesterStatusCard(request: AccountRequest): IAdaptiveCard {
 
 function reviewCard(request: AccountRequest, options: ResolvedOptions): IAdaptiveCard {
   const card = accountReviewCard(request, options.provisionedUserDefaults ?? {});
-  if (request.status !== 'created') return card;
+  if (request.status !== 'creating' && request.status !== 'created') return card;
   return {
     ...card,
     actions: [{
@@ -502,7 +502,9 @@ export function buildAccountRequestActions(deps: AccountRequestActionDeps): Acco
     });
 
     return messageResponse(
-      request.status === 'created' ? 'Retrying account pairing…' : 'Reviewing account request…',
+      request.status === 'created' || request.status === 'creating'
+        ? 'Retrying account pairing…'
+        : 'Reviewing account request…',
     );
   }
 
