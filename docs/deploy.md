@@ -81,6 +81,19 @@ Operational notes:
 - Card-update failures post a read-only follow-up. If the recorded review card is still available, use it for any further review attempt. Update failures are logged as `[teams] account review: card update failed` or `[teams] account request delivery: card update failed` (the `... failure: card update failed` variants are similar) and do not include a request ID. Request-scoped decision and delivery errors use `[teams] Account request <id>: ...` instead.
 - Live verification: from an unpaired test user DM, submit a request and review it once to a paired user, once to a group chat with the bot present, and once to a standard channel with the bot installed. Confirm prefilled values, persisted participant settings and Teams link, a decline, an unpaired or unprivileged click, an unavailable destination with retry, and removing then restoring the reviewer's `pair` grant before Retry pairing. Confirm the requester's DM receives the outcome and the shared card loses its inputs after the decision.
 
+### Local account-request smoke test
+
+`scripts/smoke-account-requests.mjs` drives a synthetic unpaired user through the prompt card, submission, review, approval or decline, and verifies the persisted request, review receipt, created participant, Teams link, and configured defaults. It posts to the connector's local HTTP inbound endpoint, so run Legion with `"transport": "http"` and `DANGEROUSLY_ALLOW_UNAUTHENTICATED_REQUESTS=true` for the test, and give the reviewer the grants above. Restore `"transport": "socket"` afterwards if the instance normally uses Socket Mode.
+
+```bash
+LEGION_TEAMS_SMOKE_WORKSPACE=/path/to/legion-workspace \
+LEGION_TEAMS_SMOKE_CONVERSATION_ID='<personal-conversation-id>' \
+LEGION_TEAMS_SMOKE_REVIEWER_AAD='<reviewer-aad-object-id>' \
+node scripts/smoke-account-requests.mjs
+```
+
+`LEGION_TEAMS_SMOKE_BASE` defaults to `http://127.0.0.1:3978`; `LEGION_TEAMS_SMOKE_PARTICIPANT` defaults to `assistant`. Set `SMOKE_DECISION=decline` to exercise the decline path. If `LEGION_TEAMS_SMOKE_LOG` points at the Legion log and the runtime logs SDK sends as `[teams-send]`, the script also verifies the prompt and review card sends; otherwise it submits without a prompt-card activity ID. The script creates a synthetic requester and a `teams-request-<id>` participant; remove them after the run if the workspace is shared.
+
 ## Operations and troubleshooting
 
 - Watch for `[legion] external connector 'teams' started` in Legion logs. This only confirms connector startup, not that each bot is usable.
