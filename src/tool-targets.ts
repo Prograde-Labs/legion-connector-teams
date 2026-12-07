@@ -124,7 +124,10 @@ async function resolveExactTarget(
     if (externalId.includes(';') || externalId.trim() !== externalId) {
       return fail(`channel identity '${externalId}' is not a top-level channel`);
     }
-    // Inbound usually records the channel type on thread routes, not on the proactive root.
+    // A paired identity alone does not prove the channel is a standard channel the
+    // bot has been added to. Require an inbound thread record that explicitly
+    // records the standard subtype, this bot's tenant, and the same channel.
+    let verifiedStandardThread = false;
     for (const [key, record] of Object.entries(deps.state.conversations)) {
       if (!key.startsWith(`${appId}:`) ||
           (record.channelId !== externalId && record.externalId !== externalId && record.conversationId !== externalId)) {
@@ -136,6 +139,19 @@ async function resolveExactTarget(
       if (record.tenantId !== undefined && record.tenantId !== tenantId) {
         return fail(`stored channel '${externalId}' belongs to another tenant`);
       }
+      if ((record.channelId !== undefined && record.channelId !== externalId) ||
+          (record.externalId !== undefined && record.externalId !== externalId)) {
+        return fail(`stored Teams route for '${participantId}' does not match its destination`);
+      }
+      if (record.conversationType === 'channel' && record.channelId === externalId &&
+          record.externalId === externalId && record.tenantId === tenantId &&
+          record.channelType === 'standard' && nonBlankId(record.conversationId) &&
+          record.conversationId !== externalId) {
+        verifiedStandardThread = true;
+      }
+    }
+    if (!verifiedStandardThread) {
+      return fail('Mention the bot in the configured standard Teams channel, then retry delivery.');
     }
   }
   if (conversationType === 'groupChat' && !deps.options.groupChats) {

@@ -5,7 +5,7 @@ import { BotPool, type AppHandlers, type TeamsAppLike } from './bot-pool.js';
 import type { BotEntry, DirectoryParticipant } from './directory.js';
 import type { TeamsActivity } from './inbound.js';
 import { resolveOptions, type TeamsConnectorOptions } from './options.js';
-import { emptyState, type StateStore } from './state.js';
+import { emptyState, type ConversationRecord, type StateStore, type TeamsState } from './state.js';
 
 const groupId = '19:g@thread.v2';
 const channelId = '19:channel@thread.tacv2';
@@ -33,6 +33,16 @@ const channelActivity: TeamsActivity = {
   },
   replyToId: 'card-1',
 };
+
+function recordChannelThread(
+  state: TeamsState, overrides: Partial<ConversationRecord> = {}, appId = 'app',
+  id = '19:channel@thread.tacv2;messageid=observed',
+): void {
+  state.conversations[`${appId}:team-general:${id}`] = {
+    conversationId: id, conversationType: 'channel', externalId: channelId, channelId,
+    tenantId: 'bot-tenant', channelType: 'standard', updatedAt, ...overrides,
+  };
+}
 
 async function setup(destination: string, override: Partial<TeamsConnectorOptions> = {}) {
   const participants: DirectoryParticipant[] = [
@@ -118,15 +128,43 @@ describe('sendAccountReview', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('creates a top-level post even if another thread in the channel is already known', async () => {
+  it('uses a verified standard channel thread to post at the channel root without a cached root route', async () => {
     const { deps, send } = await setup('team-general');
-    const existingThread = '19:channel@thread.tacv2;messageid=previous';
-    deps.state.conversations[`app:team-general:${existingThread}`] = {
-      conversationId: existingThread, conversationType: 'channel', externalId: channelId, channelId,
-      tenantId: 'bot-tenant', channelType: 'standard', updatedAt,
-    };
+    recordChannelThread(deps.state);
     await expect(sendAccountReview(deps, request)).resolves.toEqual(channelDelivery);
     expect(send).toHaveBeenCalledWith(channelId, expect.anything());
+  });
+
+  it('rejects a bare manually paired channel with a sanitized setup error', async () => {
+    const { deps, send } = await setup('team-general');
+    await expect(sendAccountReview(deps, request)).rejects.toThrow(
+      'Mention the bot in the configured standard Teams channel, then retry delivery.',
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(deps.state.conversations).toEqual({});
+  });
+
+  it.each([
+    ['no channel subtype', { channelType: undefined }, 'app'],
+    ['no recorded tenant', { tenantId: undefined }, 'app'],
+    ['another bot', {}, 'other-app'],
+    ['no recorded channel ID', { channelId: undefined }, 'app'],
+    ['a non-channel route', { conversationType: 'groupChat' }, 'app'],
+  ] as const)('rejects purported channel metadata with %s', async (_reason, record, appId) => {
+    const { deps, send } = await setup('team-general');
+    recordChannelThread(deps.state, record, appId);
+    await expect(sendAccountReview(deps, request)).rejects.toThrow(/mention the bot/i);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not treat a cached proactive root as proof of channel subtype', async () => {
+    const { deps, send } = await setup('team-general');
+    deps.state.conversations[`app:team-general:${channelId}`] = {
+      conversationId: channelId, conversationType: 'channel', externalId: channelId, channelId,
+      tenantId: 'bot-tenant', updatedAt,
+    };
+    await expect(sendAccountReview(deps, request)).rejects.toThrow(/mention the bot/i);
+    expect(send).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -142,17 +180,17 @@ describe('sendAccountReview', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it.each(['private', 'shared'])('blocks a channel flagged %s on a stored thread', async (channelType) => {
+  it.each(['private', 'shared'])('blocks a %s flag even when a different thread says standard', async (channelType) => {
     const { deps, send } = await setup('team-general');
-    deps.state.conversations[`app:team-general:${threadId}`] = {
-      conversationId: threadId, conversationType: 'channel', externalId: channelId, channelId, channelType, updatedAt,
-    };
+    recordChannelThread(deps.state);
+    recordChannelThread(deps.state, { channelType }, 'app', threadId);
     await expect(sendAccountReview(deps, request)).rejects.toThrow(/standard/);
     expect(send).not.toHaveBeenCalled();
   });
 
   it('rejects a channel root record pointing to a thread', async () => {
     const { deps, send } = await setup('team-general');
+    recordChannelThread(deps.state);
     deps.state.conversations[`app:team-general:${channelId}`] = {
       conversationId: threadId, conversationType: 'channel', externalId: channelId, channelId, updatedAt,
     };
@@ -160,12 +198,10 @@ describe('sendAccountReview', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('rejects a known channel from a different tenant even without a root route', async () => {
+  it('rejects a foreign tenant conflict even when a standard thread for the bot tenant exists', async () => {
     const { deps, send } = await setup('team-general');
-    deps.state.conversations[`app:team-general:${threadId}`] = {
-      conversationId: threadId, conversationType: 'channel', externalId: channelId, channelId, updatedAt,
-      tenantId: 'other-tenant', channelType: 'standard',
-    };
+    recordChannelThread(deps.state);
+    recordChannelThread(deps.state, { tenantId: 'other-tenant' }, 'app', threadId);
     await expect(sendAccountReview(deps, request)).rejects.toThrow(/tenant/);
     expect(send).not.toHaveBeenCalled();
   });
@@ -187,6 +223,7 @@ describe('sendAccountReview', () => {
 
   it.each([undefined, '   '])('treats activity ID %j as unconfirmed', async (id) => {
     const { deps, send } = await setup('team-general');
+    recordChannelThread(deps.state);
     send.mockResolvedValueOnce({ id });
     await expect(sendAccountReview(deps, request)).rejects.toThrow(/activity ID/);
   });
