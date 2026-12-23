@@ -41,7 +41,7 @@ The connector accepts personal chats, group chats, and standard team channels, a
 
 Use `scripts/provision-teams-bot.mjs` for each participant or `scripts/provision-all.mjs` for a selection. Existing bot registrations are reused; new identities are added through Legion's `pair` API and discovered on the next rescan (60 seconds by default). `--force` registers a replacement and updates the participant file; restart Legion or reconcile its in-memory collective before relying on the replacement, because the old identity remains active until then. See the [README](../README.md#provisioning) for arguments, credentials, and the dry-run warning. Manually install every bot in Teams; registration alone does not install it for users.
 
-The generated Teams app manifest is version `1.2.0` and advertises the `/new`, `/switch`, `/compact`, `/context`, `/whoami`, `/pair`, and `/help` commands. It includes `personal`, `groupChat`, and `team` scopes and no RSC permissions. Updating an existing install requires uploading the new package (or updating the app) in Teams; the command list and `team` scope are not picked up from a bot restart alone.
+The generated Teams app manifest uses manifest schema `1.25` with `supportsChannelFeatures: "tier1"`, app version `1.2.0`, and advertises the `/new`, `/switch`, `/compact`, `/context`, `/whoami`, `/pair`, and `/help` commands. It includes `personal`, `groupChat`, and `team` scopes and no RSC permissions. Updating an existing install requires uploading the new package (or updating the app) in Teams; the command list and `team` scope are not picked up from a bot restart alone.
 
 ## Account requests
 

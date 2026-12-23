@@ -103,10 +103,11 @@ if (!dryRun && !reuse) {
 const appId = reuse ? previous.externalId : env.CLIENT_ID ?? '<app-id>';
 
 const manifest = {
-  $schema: 'https://developer.microsoft.com/en-us/json-schemas/teams/v1.19/MicrosoftTeams.schema.json',
-  manifestVersion: '1.19',
+  $schema: 'https://developer.microsoft.com/en-us/json-schemas/teams/v1.25/MicrosoftTeams.schema.json',
+  manifestVersion: '1.25',
   version: '1.2.0',
   id: appId,
+  supportsChannelFeatures: 'tier1',
   developer: {
     name: 'Prograde Labs',
     websiteUrl: 'https://prograde-labs.com',

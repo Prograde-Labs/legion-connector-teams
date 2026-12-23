@@ -380,7 +380,7 @@ Use `--force` to register a new bot and replace the identity in the participant 
 
 Install each generated app manually in Teams using the printed install link or package. If SecretStore setup fails after app creation, credentials remain in the environment file; follow the script's recovery message before rerunning to avoid duplicate registrations.
 
-The manifest is version `1.2.0` and includes `personal`, `groupChat`, and `team` scopes for both the bot and its command list. It declares no RSC permissions. Existing installs must be re-uploaded or upgraded to gain the `team` scope and become installable in a team; rerun the provisioning script for each bot and upload or update the generated package.
+The app manifest is version `1.2.0` on manifest schema `1.25` with `supportsChannelFeatures: "tier1"`, and includes `personal`, `groupChat`, and `team` scopes for both the bot and its command list. It declares no RSC permissions. Existing installs must be re-uploaded or upgraded to gain the `team` scope and become installable in a team; rerun the provisioning script for each bot and upload or update the generated package.
 
 ## Testing
 

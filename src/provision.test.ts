@@ -81,7 +81,9 @@ esac
     expect(stdout + stderr).not.toMatch(/stub-secret|operator-token|stub-password/);
     const manifest = JSON.parse(await readFile(join(workspace, '.legion/teams-apps/assistant/manifest.json'), 'utf8'));
     expect(manifest.bots).toEqual([expect.objectContaining({ botId: appId, scopes: ['personal', 'groupChat', 'team'] })]);
+    expect(manifest.manifestVersion).toBe('1.25');
     expect(manifest.version).toBe('1.2.0');
+    expect(manifest.supportsChannelFeatures).toBe('tier1');
     expect(manifest.commandLists).toBeUndefined();
     expect(manifest.bots[0].commandLists).toEqual([
       {
