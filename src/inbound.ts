@@ -27,7 +27,7 @@ import { provisionUser } from './provision.js';
 import { resolveReplyHint } from './reply-hint.js';
 import { sendText } from './render.js';
 import { unsupportedChatText } from './supported-types.js';
-import type { StateStore, TeamsState } from './state.js';
+import type { ConversationType, StateStore, TeamsState } from './state.js';
 import { lookupMessageByActivityId, recordMessage } from './tool-state.js';
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
 
@@ -363,9 +363,11 @@ async function runTurn(args: {
   text: string;
   finalTextSuffix?: string;
   recordConversationId?: string;
+  conversationType?: ConversationType;
 }): Promise<void> {
   const {
     deps, context, participantId, key, text, finalTextSuffix, recordConversationId,
+    conversationType,
   } = args;
   const stopTyping = startTyping(context, deps.options.typingIntervalMs);
 
@@ -378,6 +380,10 @@ async function runTurn(args: {
       conversationId: deps.state.legionConversations[key],
       options: deps.options,
       finalTextSuffix,
+      mentions: {
+        collective: deps.collective,
+        conversationType,
+      },
       stream: context.stream,
       send: (activity) => context.send(activity),
       stopTyping,
@@ -590,6 +596,7 @@ export async function handleInbound(
           text: message,
           finalTextSuffix: resolveReplyHint(deps.options.channelReplyHint, deps.bot.name),
           recordConversationId: threadId,
+          conversationType: 'channel',
         });
         return;
       }
@@ -684,6 +691,7 @@ export async function handleInbound(
           participantId: group.participantId,
           key,
           text: message,
+          conversationType: 'groupChat',
         });
         return;
       }
@@ -788,6 +796,7 @@ export async function handleInbound(
         participantId: user.participantId,
         key,
         text,
+        conversationType: 'personal',
       });
       return;
     }

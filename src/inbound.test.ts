@@ -82,6 +82,13 @@ const channelActivity = (text: string, overrides: Record<string, unknown> = {}) 
 });
 
 const captureReply = () => vi.fn(async (_value: unknown) => undefined);
+
+const finalResponseStream = (response: string) => ({
+  conversationId: 'conv-1',
+  gen: (async function* (): AsyncGenerator<StreamChunk> {
+    yield { type: 'stream:done', result: { status: 'success', data: { response } } };
+  })(),
+});
 const label = { entities: [expect.objectContaining({ additionalType: ['AIGeneratedContent'] })] };
 const alice = { id: 'alice', identities: [{ connector: 'teams', externalId: 'aad-1' }] };
 const provisionedUserDefaults = {
@@ -764,6 +771,74 @@ describe('handleInbound group chats', () => {
       text: 'Only registered users can redeem pairing codes.',
     }));
     expect(s.state.pendingPairs[code]).toBeDefined();
+  });
+});
+
+describe('handleInbound outbound mentions', () => {
+  const bob = {
+    id: 'bob', name: 'Bob', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+  };
+  const group = {
+    id: 'team-eng', name: 'Engineering', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams-group', externalId: '19:group@thread.v2' }],
+  };
+  const channel = {
+    id: 'team-general', name: 'General', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }],
+  };
+
+  it.each([
+    { label: 'group chat', makeActivity: groupActivity, participant: group },
+    { label: 'channel', makeActivity: channelActivity, participant: channel },
+  ])('resolves mentions in $label replies', async ({ makeActivity, participant }) => {
+    const s = setup([alice, participant, bob]);
+    s.streamTool.mockResolvedValueOnce(finalResponseStream('Hi @bob'));
+    const send = captureReply();
+    await handleInbound(inboundDeps(s, { channelReplyHint: null }), {
+      activity: makeActivity('hello'), send,
+    });
+    const activity = send.mock.calls.at(-1)?.[0] as {
+      text?: string;
+      entities?: Array<Record<string, unknown>>;
+    };
+    expect(activity.text).toBe('Hi <at>Bob</at>');
+    expect(activity.entities).toContainEqual({
+      type: 'mention',
+      text: '<at>Bob</at>',
+      mentioned: { id: 'aad-bob', name: 'Bob', role: 'user' },
+    });
+  });
+
+  it('keeps mention tokens literal in personal replies', async () => {
+    const s = setup([alice, bob]);
+    s.streamTool.mockResolvedValueOnce(finalResponseStream('Hi @bob'));
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), { activity: activity('hello'), send });
+    const sent = send.mock.calls.at(-1)?.[0] as {
+      text?: string;
+      entities?: Array<{ type?: string }>;
+    };
+    expect(sent.text).toBe('Hi @bob');
+    expect(sent.entities?.some((entity) => entity.type === 'mention')).toBe(false);
+  });
+
+  it('does not resolve mentions in command replies', async () => {
+    const s = setup([alice, group, bob]);
+    const send = captureReply();
+    await handleInbound(inboundDeps(s), {
+      activity: groupActivity('/whoami', {
+        from: { id: '29:1', name: '@bob', aadObjectId: 'aad-1' },
+      }),
+      send,
+    });
+    const sent = send.mock.calls.at(-1)?.[0] as {
+      text?: string;
+      entities?: Array<{ type?: string }>;
+    };
+    expect(sent.text).toContain('Sender: @bob');
+    expect(sent.text).not.toContain('<at>');
+    expect(sent.entities?.some((entity) => entity.type === 'mention')).toBe(false);
   });
 });
 
