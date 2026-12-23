@@ -2,6 +2,12 @@
 import type { ConnectorContext, StreamChunk, ToolResult } from '@legion-collective/core';
 import { MessageActivityInput } from '@microsoft/teams.api';
 import { describeError } from './errors.js';
+import {
+  addMentionEntities,
+  prepareText,
+  type MentionContext,
+  type PreparedText,
+} from './mentions.js';
 import type { ResolvedOptions } from './options.js';
 import { approvalCard, toolCard, type ApprovalRequest } from './render.js';
 
@@ -39,6 +45,8 @@ export interface CommunicateDeps {
   logContext?: CommunicateLogContext;
   /** Appended only to the final text of a normal turn. */
   finalTextSuffix?: string;
+  /** Optional outbound mention context; omitted keeps literal behavior. */
+  mentions?: MentionContext;
 }
 
 const hasText = (text: string | undefined): text is string =>
@@ -136,12 +144,6 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
 
   const suffix = deps.finalTextSuffix?.trim();
   let hintDelivered = false;
-  const withSuffix = (text: string): string => {
-    // Error turns never carry the channel hint.
-    if (!suffix || final?.status === 'error') return text;
-    hintDelivered = true;
-    return `${text}\n\n${suffix}`;
-  };
 
   const { gen, conversationId } = await deps.ctx.streamTool(deps.userId, 'communicate', {
     to: deps.botOwnerId,
@@ -203,9 +205,27 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     }
   };
 
-  const reply = async (text: string): Promise<{ ok: boolean; id?: string }> => {
-    const activity = new MessageActivityInput(text);
+  const prepareAgentText = (text: string): PreparedText =>
+    deps.mentions
+      ? prepareText(text, deps.mentions.collective, deps.mentions.conversationType)
+      : { text, mentions: [] };
+
+  const addSuffix = (prepared: PreparedText, suffixText: string): PreparedText => ({
+    text: `${prepared.text}\n\n${suffixText}`,
+    mentions: prepared.mentions,
+  });
+
+  const withSuffix = (prepared: PreparedText): PreparedText => {
+    // Error turns never carry the channel hint.
+    if (!suffix || final?.status === 'error') return prepared;
+    hintDelivered = true;
+    return addSuffix(prepared, suffix);
+  };
+
+  const sendPrepared = async (prepared: PreparedText): Promise<{ ok: boolean; id?: string }> => {
+    const activity = new MessageActivityInput(prepared.text);
     if (deps.options.aiLabel) activity.addAiGenerated();
+    addMentionEntities(activity, prepared.mentions);
     try {
       const sent = await sendWithRetry(activity);
       return { ok: true, id: (sent as { id?: string } | undefined)?.id };
@@ -214,6 +234,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       return { ok: false };
     }
   };
+
+  /** Send system text without mention resolution. */
+  const reply = (text: string): Promise<{ ok: boolean; id?: string }> =>
+    sendPrepared({ text, mentions: [] });
+
+  /** Send agent-authored text, applying mention resolution and the channel hint. */
+  const replyAgent = (text: string): Promise<{ ok: boolean; id?: string }> =>
+    sendPrepared(withSuffix(prepareAgentText(text)));
 
   const closeOnce = async (): Promise<{ id?: string } | undefined> => {
     const stream = deps.stream!;
@@ -252,7 +280,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     }
   };
 
-  const flushSegment = async (rawText?: string): Promise<void> => {
+  const flushSegment = async (rawText?: string, appendedSuffix?: string): Promise<void> => {
     // Without a streamer, keep the full text for the final fallback send.
     if (!deps.stream) return;
     const text = current;
@@ -268,10 +296,13 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     // Minimal detail still segments so the final response can be selected,
     // but it never streams or closes a message.
     if (deps.options.maxDetail === 'minimal') return;
+    const preparedForAgent = prepareAgentText(text);
+    const prepared = appendedSuffix ? addSuffix(preparedForAgent, appendedSuffix) : preparedForAgent;
+    const needsReplay = preparedForAgent.mentions.length > 0 || preparedForAgent.text !== text;
     // After a failed close the SDK stream may still be settling; use plain
     // sends for the rest of the turn so a stale close cannot take new text.
     if (!streaming) {
-      const sent = await reply(text);
+      const sent = await sendPrepared(prepared);
       if (sent.ok) {
         lastDelivered = delivered;
         outboundActivityId = sent.id ?? outboundActivityId;
@@ -279,6 +310,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       return;
     }
     try {
+      if (needsReplay) {
+        // Replace the streamed raw text with resolved <at> markup and entities
+        // so the SDK's final activity preserves the mention metadata.
+        clearStreamText();
+        const activity = new MessageActivityInput(prepared.text);
+        addMentionEntities(activity, prepared.mentions);
+        deps.stream?.emit(activity);
+      }
       const sent = await closeWithRetry();
       lastDelivered = delivered;
       outboundActivityId = sent?.id ?? outboundActivityId;
@@ -288,7 +327,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       // The SDK keeps the failed cycle's text; discard it so the next segment
       // does not re-emit this segment's text.
       clearStreamText();
-      const sent = await reply(text);
+      const sent = await sendPrepared(prepared);
       if (sent.ok) {
         lastDelivered = delivered;
         outboundActivityId = sent.id ?? outboundActivityId;
@@ -381,12 +420,13 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
           !willSendFinalResponse &&
           hasText(current);
         const rawCurrent = current;
+        let appendedSuffix: string | undefined;
         if (appendToSegment) {
-          current += `\n\n${suffix}`;
+          appendedSuffix = suffix;
           hintDelivered = true;
           if (streaming) deps.stream?.emit(`\n\n${suffix}`);
         }
-        await flushSegment(appendToSegment ? rawCurrent : undefined);
+        await flushSegment(appendToSegment ? rawCurrent : undefined, appendedSuffix);
         await refreshToolCards();
         if (streaming && deps.options.maxDetail !== 'minimal' && final.status === 'pending_approval') {
           deps.stream?.update('Awaiting approval…');
@@ -429,7 +469,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   if (deps.options.maxDetail === 'minimal') {
     const text = hasText(finalResponse) ? finalResponse : segments[segments.length - 1] ?? current;
     if (hasText(text)) {
-      const sent = await reply(withSuffix(text));
+      const sent = await replyAgent(text);
       if (sent.ok) {
         lastDelivered = text;
         outboundActivityId = sent.id ?? outboundActivityId;
@@ -438,14 +478,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   } else if (!deps.stream) {
     const text = hasText(current) ? current : finalResponse;
     if (hasText(text)) {
-      const sent = await reply(withSuffix(text));
+      const sent = await replyAgent(text);
       if (sent.ok) {
         lastDelivered = text;
         outboundActivityId = sent.id ?? outboundActivityId;
       }
     }
   } else if (hasText(finalResponse) && finalResponse !== lastDelivered) {
-    const sent = await reply(withSuffix(finalResponse));
+    const sent = await replyAgent(finalResponse);
     if (sent.ok) {
       lastDelivered = finalResponse;
       outboundActivityId = sent.id ?? outboundActivityId;
@@ -476,9 +516,11 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     // place so the hint is part of the one answer instead of a separate
     // message containing only the hint.
     if (outboundActivityId) {
-      const activity = new MessageActivityInput(`${lastDelivered}\n\n${suffix}`);
+      const prepared = addSuffix(prepareAgentText(lastDelivered), suffix);
+      const activity = new MessageActivityInput(prepared.text);
       activity.id = outboundActivityId;
       if (deps.options.aiLabel) activity.addAiGenerated();
+      addMentionEntities(activity, prepared.mentions);
       try {
         await sendWithRetry(activity);
         hintDelivered = true;

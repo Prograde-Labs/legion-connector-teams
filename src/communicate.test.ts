@@ -4,6 +4,7 @@ import { runCommunicate, type TeamsStreamer } from './communicate.js';
 import { resolveOptions } from './options.js';
 import type { ConnectorContext, StreamChunk } from '@legion-collective/core';
 import type { MessageActivityInput } from '@microsoft/teams.api';
+import type { CollectiveLike } from './directory.js';
 
 function fakeCtx(chunks: StreamChunk[]) {
   return {
@@ -20,6 +21,7 @@ function fakeCtx(chunks: StreamChunk[]) {
 function fakeStream() {
   const stream = {
     emitted: [] as string[],
+    activities: [] as MessageActivityInput[],
     messages: [] as string[],
     updates: [] as string[],
     open: '',
@@ -27,16 +29,14 @@ function fakeStream() {
     clears: 0,
     closeTimes: [] as number[],
     failCloseOnce: false,
-    /** Throw this error on the next close, then clear it. */
     closeError: undefined as unknown,
-    /** Return undefined on the next close, then clear the flag. */
     closeUndefinedOnce: false,
-    /** Hold the close open this long before resolving. */
     hangCloseMs: 0,
     emit(activity: MessageActivityInput | string) {
-      const text = String(activity);
+      const text = typeof activity === 'string' ? activity : activity.text ?? '';
       stream.emitted.push(text);
       stream.open += text;
+      if (typeof activity !== 'string') stream.activities.push(activity);
     },
     update(text: string) {
       stream.updates.push(text);
@@ -45,6 +45,7 @@ function fakeStream() {
       stream.clears++;
       stream.open = '';
       stream.emitted.length = 0;
+      stream.activities.length = 0;
     },
     async close() {
       stream.closes++;
@@ -83,6 +84,27 @@ function axiosError(status: number, headers: Record<string, string> = {}) {
 const options = (overrides = {}) =>
   resolveOptions({ stateDir: '/tmp/x', segmentPacingMs: 0, ...overrides });
 const aiLabel = { entities: [expect.objectContaining({ additionalType: ['AIGeneratedContent'] })] };
+
+const mentionCollective = {
+  list: () => [
+    {
+      id: 'assistant', name: 'Assistant', status: 'active',
+      identities: [{ connector: 'teams-bot', externalId: 'app' }],
+    },
+    {
+      id: 'bob', name: 'Bob', status: 'active',
+      identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+    },
+  ],
+  get: () => undefined,
+  findByIdentity: () => undefined,
+} as unknown as CollectiveLike;
+const groupMentions = { collective: mentionCollective, conversationType: 'groupChat' as const };
+const bobMention = {
+  type: 'mention',
+  text: '<at>Bob</at>',
+  mentioned: { id: 'aad-bob', name: 'Bob', role: 'user' },
+};
 
 describe('runCommunicate', () => {
   it('replaces native stream text on a snapshot', async () => {
@@ -1186,5 +1208,161 @@ describe('runCommunicate reply hint edge cases', () => {
       text: `Answer\n\n${hint}`,
     }));
     expect(stream.messages).toEqual(['Answer']);
+  });
+});
+
+describe('runCommunicate mentions', () => {
+  it('resolves mentions in a plain final response and keeps the AI label', async () => {
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([{
+        type: 'stream:done',
+        result: { status: 'success', data: { response: 'Hi @bob' } },
+      }]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), send,
+      mentions: groupMentions,
+    });
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'Hi <at>Bob</at>',
+      entities: [
+        expect.objectContaining({ additionalType: ['AIGeneratedContent'] }),
+        bobMention,
+      ],
+    }));
+  });
+
+  it('replays a streamed segment with mention entities before closing', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Hi @bob' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options(), stream, send, mentions: groupMentions,
+    });
+    expect(stream.clears).toBe(1);
+    expect(stream.activities).toHaveLength(1);
+    expect(stream.activities[0]).toMatchObject({
+      text: 'Hi <at>Bob</at>',
+      entities: [bobMention],
+    });
+    expect(stream.messages).toEqual(['Hi <at>Bob</at>']);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('uses prepared mention entities on the plain fallback after a failed stream close', async () => {
+    const stream = fakeStream();
+    stream.failCloseOnce = true;
+    const send = vi.fn(async (_activity: MessageActivityInput) => ({ id: 'fallback-1' }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await runCommunicate({
+        ctx: fakeCtx([
+          { type: 'text_delta', delta: 'Hi @bob' },
+          { type: 'stream:done', result: { status: 'success' } },
+        ]),
+        userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+        options: options(), stream, send, mentions: groupMentions,
+      });
+      expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        text: 'Hi <at>Bob</at>',
+        entities: [
+          expect.objectContaining({ additionalType: ['AIGeneratedContent'] }),
+          bobMention,
+        ],
+      }));
+    } finally { log.mockRestore(); }
+  });
+
+  it('does not resolve mentions in error replies', async () => {
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([{ type: 'stream:error', error: '@bob failed' }]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), send,
+      mentions: groupMentions,
+    });
+    const activity = send.mock.calls.at(-1)?.[0] as {
+      text?: string;
+      entities?: Array<{ type?: string }>;
+    };
+    expect(activity.text).toBe('Error: @bob failed');
+    expect(activity.entities?.some((entity) => entity.type === 'mention')).toBe(false);
+  });
+
+  it('does not resolve mentions in rejected replies', async () => {
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([{
+        type: 'stream:done',
+        result: { status: 'rejected', message: 'Rejected @bob' },
+      }]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), send,
+      mentions: groupMentions,
+    });
+    const activity = send.mock.calls.at(-1)?.[0] as {
+      text?: string;
+      entities?: Array<{ type?: string }>;
+    };
+    expect(activity.text).toBe('Rejected @bob');
+    expect(activity.entities?.some((entity) => entity.type === 'mention')).toBe(false);
+  });
+
+  it('does not resolve the channel hint and preserves mention entities', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Hi @bob' },
+        { type: 'stream:done', result: { status: 'success', data: { response: 'Hi @bob' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(),
+      stream, send, finalTextSuffix: 'Ping @bob to continue.',
+      mentions: { collective: mentionCollective, conversationType: 'channel' },
+    });
+    expect(stream.messages).toEqual(['Hi <at>Bob</at>\n\nPing @bob to continue.']);
+    expect(stream.activities.at(-1)?.entities).toEqual([bobMention]);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('keeps mention entities when updating a delivered answer with the channel hint', async () => {
+    const send = vi.fn(async (_activity: MessageActivityInput) => ({ id: 'act-1' }));
+    const stream = fakeStream();
+    const hint = 'Ping @bob to continue.';
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Hi @bob' },
+        { type: 'iteration_start', iteration: 1 },
+        { type: 'stream:done', result: { status: 'success', data: { response: 'Hi @bob' } } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(),
+      stream, send, finalTextSuffix: hint,
+      mentions: { collective: mentionCollective, conversationType: 'channel' },
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      id: 'm1',
+      text: `Hi <at>Bob</at>\n\n${hint}`,
+      entities: [
+        expect.objectContaining({ additionalType: ['AIGeneratedContent'] }),
+        bobMention,
+      ],
+    }));
+  });
+
+  it('keeps mention tokens literal in personal chats', async () => {
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([{
+        type: 'stream:done',
+        result: { status: 'success', data: { response: 'Hi @bob' } },
+      }]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi', options: options(), send,
+      mentions: { collective: mentionCollective, conversationType: 'personal' },
+    });
+    const activity = send.mock.calls[0][0] as MessageActivityInput;
+    expect(activity.text).toBe('Hi @bob');
+    expect(activity.entities?.some((entity) => entity.type === 'mention')).toBe(false);
   });
 });
