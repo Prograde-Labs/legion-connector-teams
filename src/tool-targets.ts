@@ -57,6 +57,35 @@ function conversationForApp(
   return undefined;
 }
 
+function conversationTarget(
+  conversationId: string,
+  key: string | undefined,
+  conversationType: ConversationType | undefined,
+): ConversationTarget {
+  return {
+    conversationId,
+    ...(key === undefined ? {} : { key }),
+    ...(conversationType === undefined ? {} : { conversationType }),
+  };
+}
+
+function messageTarget(
+  deps: TeamsToolDeps,
+  appId: string,
+  conversationId: string,
+  activityId: string,
+): { conversationId: string; activityId: string; conversationType?: ConversationType } {
+  const key = conversationForApp(deps.state, appId, conversationId);
+  const conversationType = key === undefined
+    ? undefined
+    : deps.state.conversations[key]?.conversationType;
+  return {
+    conversationId,
+    activityId,
+    ...(conversationType === undefined ? {} : { conversationType }),
+  };
+}
+
 function isDisabledChannel(
   deps: TeamsToolDeps,
   appId: string,
@@ -73,6 +102,7 @@ const channelDisabledError = (conversationId: string): string =>
 interface ConversationTarget {
   conversationId: string;
   key?: string;
+  conversationType?: ConversationType;
 }
 
 interface ExactConversationTarget extends ConversationTarget {
@@ -85,7 +115,7 @@ function nonBlankId(value: unknown): value is string {
 
 async function createPersonalTarget(
   state: TeamsState, app: TeamsAppLike, key: string, externalId: string, tenantId?: string, exact = false,
-): Promise<Resolved<ConversationTarget>> {
+): Promise<Resolved<ExactConversationTarget>> {
   try {
     const conversation = await app.api.conversations.create({
       members: [{ id: externalId }],
@@ -100,7 +130,7 @@ async function createPersonalTarget(
       tenantId,
       updatedAt: new Date().toISOString(),
     };
-    return succeed({ conversationId: conversation.id, key });
+    return succeed({ conversationId: conversation.id, key, conversationType: 'personal' });
   } catch (error) {
     return fail(`Teams conversation creation failed: ${describeError(error)}`);
   }
@@ -172,8 +202,7 @@ async function resolveExactTarget(
     return succeed({ conversationId: existing.conversationId, conversationType, key });
   }
   if (conversationType === 'personal') {
-    const created = await createPersonalTarget(deps.state, app, key, externalId, tenantId, true);
-    return created.ok ? succeed({ ...created.value, conversationType }) : created;
+    return createPersonalTarget(deps.state, app, key, externalId, tenantId, true);
   }
 
   deps.state.conversations[key] = {
@@ -210,7 +239,11 @@ export async function resolveConversationTarget(
     if (isDisabledChannel(deps, appId, args.conversationId)) {
       return fail(channelDisabledError(args.conversationId));
     }
-    return succeed({ conversationId: args.conversationId, key });
+    return succeed(conversationTarget(
+      args.conversationId,
+      key,
+      deps.state.conversations[key]?.conversationType,
+    ));
   }
 
   const participantId = args.participantId;
@@ -235,7 +268,7 @@ export async function resolveConversationTarget(
       channelId: channel.externalId,
       updatedAt: new Date().toISOString(),
     });
-    return succeed({ conversationId: record.conversationId, key });
+    return succeed(conversationTarget(record.conversationId, key, record.conversationType));
   }
 
   const group = participant.identities?.find((item) => item.connector === 'teams-group');
@@ -247,13 +280,13 @@ export async function resolveConversationTarget(
       externalId: group.externalId,
       updatedAt: new Date().toISOString(),
     });
-    return succeed({ conversationId: record.conversationId, key });
+    return succeed(conversationTarget(record.conversationId, key, record.conversationType));
   }
 
   const key = `${appId}:${participantId}`;
   const existing = deps.state.conversations[key];
   if (existing) {
-    return succeed({ conversationId: existing.conversationId, key });
+    return succeed(conversationTarget(existing.conversationId, key, existing.conversationType));
   }
 
   const user = participant.identities?.find((item) => item.connector === 'teams');
@@ -277,7 +310,7 @@ export async function resolveConversationTarget(
         ? `participant '${participantId}' is a channel and channels are disabled`
         : `participant '${participantId}' has no Teams identity`);
     }
-    return succeed({ conversationId: variant.conversationId, key: variantKey });
+    return succeed(conversationTarget(variant.conversationId, variantKey, variant.conversationType));
   }
 
   return createPersonalTarget(deps.state, app, key, user.externalId, deps.options.tenantId);
@@ -303,7 +336,7 @@ export function resolveMessageTarget(
   deps: TeamsToolDeps,
   appId: string,
   args: ResolveMessageArgs,
-): Resolved<{ conversationId: string; activityId: string }> {
+): Resolved<{ conversationId: string; activityId: string; conversationType?: ConversationType }> {
   const legionRecord = lookupMessageByLegionId(deps.state, args.messageId);
   if (legionRecord) {
     if (legionRecord.appId !== appId) {
@@ -315,10 +348,12 @@ export function resolveMessageTarget(
     if (isDisabledChannel(deps, appId, legionRecord.conversationId)) {
       return fail(channelDisabledError(legionRecord.conversationId));
     }
-    return succeed({
-      conversationId: legionRecord.conversationId,
-      activityId: legionRecord.activityId,
-    });
+    return succeed(messageTarget(
+      deps,
+      appId,
+      legionRecord.conversationId,
+      legionRecord.activityId,
+    ));
   }
 
   const record = lookupMessageByActivityId(deps.state, args.messageId, appId, args.conversationId);
@@ -329,7 +364,7 @@ export function resolveMessageTarget(
     if (isDisabledChannel(deps, appId, record.conversationId)) {
       return fail(channelDisabledError(record.conversationId));
     }
-    return succeed({ conversationId: record.conversationId, activityId: record.activityId });
+    return succeed(messageTarget(deps, appId, record.conversationId, record.activityId));
   }
 
   if (args.conversationId !== undefined) {
@@ -340,7 +375,7 @@ export function resolveMessageTarget(
     if (isDisabledChannel(deps, appId, args.conversationId)) {
       return fail(channelDisabledError(args.conversationId));
     }
-    return succeed({ conversationId: args.conversationId, activityId: args.messageId });
+    return succeed(messageTarget(deps, appId, args.conversationId, args.messageId));
   }
 
   return fail(`message '${args.messageId}' not found`);

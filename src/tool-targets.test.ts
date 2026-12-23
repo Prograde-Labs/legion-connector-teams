@@ -132,7 +132,7 @@ describe('resolveConversationTarget', () => {
     });
     expect(await resolveConversationTarget(deps, 'app', app, { participantId: 'alice' })).toEqual({
       ok: true,
-      value: { conversationId: 'conv-1', key: 'app:alice' },
+      value: { conversationId: 'conv-1', key: 'app:alice', conversationType: 'personal' },
     });
   });
 
@@ -154,7 +154,11 @@ describe('resolveConversationTarget', () => {
       await resolveConversationTarget(deps, 'app', app, { participantId: 'team-eng' }),
     ).toEqual({
       ok: true,
-      value: { conversationId: '19:g@thread.v2', key: 'app:team-eng:19:g@thread.v2' },
+      value: {
+        conversationId: '19:g@thread.v2',
+        key: 'app:team-eng:19:g@thread.v2',
+        conversationType: 'groupChat',
+      },
     });
   });
 
@@ -184,7 +188,14 @@ describe('resolveConversationTarget', () => {
       },
     });
     expect(await resolveConversationTarget(deps, 'app', app, { participantId: 'fallback' })).toEqual(
-      { ok: true, value: { conversationId: 'conv-9', key: 'app:fallback:aad-9' } },
+      {
+        ok: true,
+        value: {
+          conversationId: 'conv-9',
+          key: 'app:fallback:aad-9',
+          conversationType: 'personal',
+        },
+      },
     );
     expect(create).not.toHaveBeenCalled();
   });
@@ -214,7 +225,14 @@ describe('resolveConversationTarget', () => {
       },
     });
     expect(await resolveConversationTarget(deps, 'app', app, { participantId: 'fallback' })).toEqual(
-      { ok: true, value: { conversationId: 'conv-new', key: 'app:fallback:aad-2' } },
+      {
+        ok: true,
+        value: {
+          conversationId: 'conv-new',
+          key: 'app:fallback:aad-2',
+          conversationType: 'personal',
+        },
+      },
     );
   });
 
@@ -243,7 +261,7 @@ describe('resolveConversationTarget', () => {
     expect(await resolveConversationTarget(deps, 'app', app, { conversationId: 'conv-1' })).toEqual(
       {
         ok: true,
-        value: { conversationId: 'conv-1', key: 'app:alice' },
+        value: { conversationId: 'conv-1', key: 'app:alice', conversationType: 'personal' },
       },
     );
   });
@@ -277,7 +295,11 @@ describe('resolveConversationTarget', () => {
       await resolveConversationTarget(deps, 'app', app, { participantId: 'team-general' }),
     ).toEqual({
       ok: true,
-      value: { conversationId: '19:channel@thread.tacv2', key: 'app:team-general:19:channel@thread.tacv2' },
+      value: {
+        conversationId: '19:channel@thread.tacv2',
+        key: 'app:team-general:19:channel@thread.tacv2',
+        conversationType: 'channel',
+      },
     });
     expect(deps.state.conversations['app:team-general:19:channel@thread.tacv2']).toMatchObject({
       conversationId: '19:channel@thread.tacv2',
@@ -304,7 +326,11 @@ describe('resolveConversationTarget', () => {
       await resolveConversationTarget(deps, 'app', app, { participantId: 'team-mixed' }),
     ).toEqual({
       ok: true,
-      value: { conversationId: '19:channel@thread.tacv2', key: 'app:team-mixed:19:channel@thread.tacv2' },
+      value: {
+        conversationId: '19:channel@thread.tacv2',
+        key: 'app:team-mixed:19:channel@thread.tacv2',
+        conversationType: 'channel',
+      },
     });
   });
 
@@ -325,7 +351,11 @@ describe('resolveConversationTarget', () => {
       await resolveConversationTarget(deps, 'app', app, { conversationId: threadId }),
     ).toEqual({
       ok: true,
-      value: { conversationId: threadId, key: `app:team-general:${threadId}` },
+      value: {
+        conversationId: threadId,
+        key: `app:team-general:${threadId}`,
+        conversationType: 'channel',
+      },
     });
   });
 
@@ -365,7 +395,11 @@ describe('resolveConversationTarget', () => {
       await resolveConversationTarget(deps, 'app', app, { participantId: 'team-mixed' }),
     ).toEqual({
       ok: true,
-      value: { conversationId: '19:g@thread.v2', key: 'app:team-mixed:19:g@thread.v2' },
+      value: {
+        conversationId: '19:g@thread.v2',
+        key: 'app:team-mixed:19:g@thread.v2',
+        conversationType: 'groupChat',
+      },
     });
   });
 
@@ -413,7 +447,11 @@ describe('resolveMessageTarget', () => {
     );
     expect(resolveMessageTarget(deps, 'app', { messageId: 'msg-1' })).toEqual({
       ok: true,
-      value: { conversationId: 'conv-1', activityId: 'act-1' },
+      value: {
+        conversationId: 'conv-1',
+        activityId: 'act-1',
+        conversationType: 'personal',
+      },
     });
   });
 
@@ -447,7 +485,10 @@ describe('resolveMessageTarget', () => {
     });
     expect(
       resolveMessageTarget(deps, 'app', { messageId: 'act-raw', conversationId: 'conv-1' }),
-    ).toEqual({ ok: true, value: { conversationId: 'conv-1', activityId: 'act-raw' } });
+    ).toEqual({
+      ok: true,
+      value: { conversationId: 'conv-1', activityId: 'act-raw', conversationType: 'personal' },
+    });
   });
 
   it('rejects a raw activity id with an unknown conversation', () => {
@@ -595,5 +636,37 @@ describe('resolveMessageTarget', () => {
     const result = resolveMessageTarget(deps, 'app', { messageId: 'act-channel' });
     expect(result.ok).toBe(false);
     if (!result.ok) expect(result.error).toContain('channels are disabled');
+  });
+
+  it('exposes stored group types for raw conversation and message targets', async () => {
+    const { deps, app } = setup({
+      conversations: {
+        'app:team-eng:19:g@thread.v2': {
+          conversationId: '19:g@thread.v2',
+          conversationType: 'groupChat',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    });
+    expect(
+      await resolveConversationTarget(deps, 'app', app, { conversationId: '19:g@thread.v2' }),
+    ).toMatchObject({
+      ok: true,
+      value: { conversationId: '19:g@thread.v2', conversationType: 'groupChat' },
+    });
+    recordMessage(
+      deps.state,
+      {
+        appId: 'app',
+        conversationId: '19:g@thread.v2',
+        activityId: 'act-group',
+        direction: 'outbound',
+      },
+      10,
+    );
+    expect(resolveMessageTarget(deps, 'app', { messageId: 'act-group' })).toMatchObject({
+      ok: true,
+      value: { conversationId: '19:g@thread.v2', conversationType: 'groupChat' },
+    });
   });
 });
