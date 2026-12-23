@@ -2,6 +2,9 @@ import type { AnyTool, Tool, ToolContext, ToolResult } from '@legion-collective/
 import type { IAdaptiveCard } from '@microsoft/teams.cards';
 import { MessageActivityInput } from '@microsoft/teams.api';
 import { describeError } from './errors.js';
+import type { CollectiveLike } from './directory.js';
+import type { ConversationType } from './state.js';
+import { prepareCard } from './mentions.js';
 import {
   resolveCallerBot,
   resolveConversationTarget,
@@ -74,10 +77,12 @@ async function saveQuietly(deps: TeamsToolDeps): Promise<void> {
   }
 }
 
-function prepareCard(
+function prepareOutgoingCard(
   card: Record<string, unknown>,
   buttons: unknown,
   maxCardBytes: number,
+  collective: CollectiveLike,
+  conversationType?: ConversationType,
 ): { ok: true; card: Record<string, unknown> } | { ok: false; error: string } {
   const checked = validateButtons(buttons);
   if (!checked.ok) return { ok: false, error: checked.error };
@@ -90,7 +95,8 @@ function prepareCard(
       error: `card has ${actions.length} actions (at most ${MAX_CARD_ACTIONS} actions)`,
     };
   }
-  const outgoingCard = actions.length ? { ...card, actions } : card;
+  const withActions = actions.length ? { ...card, actions } : card;
+  const outgoingCard = prepareCard(withActions, collective, conversationType);
 
   const bytes = Buffer.byteLength(JSON.stringify(outgoingCard), 'utf8');
   if (bytes > maxCardBytes) {
@@ -173,10 +179,12 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
       });
       if (!target.ok) return fail(target.error);
 
-      const prepared = prepareCard(
+      const prepared = prepareOutgoingCard(
         card as Record<string, unknown>,
         raw.buttons,
         deps.options.maxCardBytes,
+        deps.collective,
+        target.value.conversationType,
       );
       if (!prepared.ok) return fail(`teams__send_card: ${prepared.error}`);
 
@@ -291,10 +299,12 @@ export function updateCardTool(deps: TeamsToolDeps): Tool {
       });
       if (!target.ok) return fail(`teams__update_card: ${target.error}`);
 
-      const prepared = prepareCard(
+      const prepared = prepareOutgoingCard(
         card as Record<string, unknown>,
         raw.buttons,
         deps.options.maxCardBytes,
+        deps.collective,
+        target.value.conversationType,
       );
       if (!prepared.ok) return fail(`teams__update_card: ${prepared.error}`);
 

@@ -1076,3 +1076,189 @@ describe('buildTeamsTools selection', () => {
     expect(buildTeamsTools(s.deps)).toEqual([]);
   });
 });
+
+describe('card mentions', () => {
+  const assistant = {
+    id: 'assistant', name: 'Assistant', type: 'agent', tools: {},
+    identities: [{ connector: 'teams-bot', externalId: 'app' }],
+  };
+  const bob = {
+    id: 'bob', name: 'Bob', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+  };
+  const alice = {
+    id: 'alice', name: 'Alice', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams', externalId: 'aad-alice' }],
+  };
+  const teamEng = {
+    id: 'team-eng', name: 'Engineering', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams-group', externalId: '19:g@thread.v2' }],
+  };
+  const bobEntity = {
+    type: 'mention',
+    text: '<at>Bob</at>',
+    mentioned: { id: 'aad-bob', name: 'Bob', role: 'user' },
+  };
+  const aliceEntity = {
+    type: 'mention',
+    text: '<at>Alice</at>',
+    mentioned: { id: 'aad-alice', name: 'Alice', role: 'user' },
+  };
+
+  function sentCard(s: ReturnType<typeof setup>): Record<string, unknown> | undefined {
+    const activity = s.sent[0]?.activity as {
+      attachments?: Array<{ content?: Record<string, unknown> }>;
+    };
+    return activity.attachments?.[0]?.content;
+  }
+
+  it('expands TextBlock and FactSet mentions in a group-chat card and merges entities', async () => {
+    const s = setup({ participants: [assistant, teamEng, bob, alice] });
+    const input: Record<string, unknown> = {
+      type: 'AdaptiveCard',
+      version: '1.4',
+      msteams: {
+        width: 'full',
+        entities: [{
+          type: 'mention',
+          text: '<at>Existing</at>',
+          mentioned: { id: 'existing', name: 'Existing' },
+        }],
+      },
+      body: [
+        { type: 'TextBlock', text: 'Hi @bob' },
+        { type: 'FactSet', facts: [{ title: 'Owner', value: '@alice' }] },
+      ],
+      actions: [{ type: 'Action.Execute', title: '@bob', data: { note: '@bob' } }],
+    };
+    const result = await run(sendCardTool(s.deps), s.context, {
+      participantId: 'team-eng',
+      card: input,
+    });
+    expect(result.status).toBe('success');
+    const card = sentCard(s);
+    expect(card?.body).toEqual([
+      { type: 'TextBlock', text: 'Hi <at>Bob</at>' },
+      { type: 'FactSet', facts: [{ title: 'Owner', value: '<at>Alice</at>' }] },
+    ]);
+    expect(card?.msteams).toEqual({
+      width: 'full',
+      entities: [
+        {
+          type: 'mention',
+          text: '<at>Existing</at>',
+          mentioned: { id: 'existing', name: 'Existing' },
+        },
+        bobEntity,
+        aliceEntity,
+      ],
+    });
+    expect(card?.actions).toEqual([
+      { type: 'Action.Execute', title: '@bob', data: { note: '@bob' } },
+    ]);
+    expect((input.body as Array<{ text?: string }>)[0].text).toBe('Hi @bob');
+  });
+
+  it('resolves mentions for a raw group conversation target using its stored type', async () => {
+    const conversationId = '19:g@thread.v2';
+    const s = setup({
+      participants: [assistant, bob],
+      conversations: {
+        [`app:team-eng:${conversationId}`]: {
+          conversationId,
+          conversationType: 'groupChat',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    });
+    const result = await run(sendCardTool(s.deps), s.context, {
+      conversationId,
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [{ type: 'TextBlock', text: 'Hi @bob' }],
+      },
+    });
+    expect(result.status).toBe('success');
+    const card = sentCard(s);
+    expect(card?.body).toEqual([{ type: 'TextBlock', text: 'Hi <at>Bob</at>' }]);
+    expect(card?.msteams).toEqual({ entities: [bobEntity] });
+  });
+
+  it('expands mentions in an updated channel-thread card', async () => {
+    const threadId = '19:channel@thread.tacv2;messageid=root';
+    const s = setup({
+      participants: [assistant, bob],
+      conversations: {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: '19:channel@thread.tacv2',
+          channelId: '19:channel@thread.tacv2',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(s.deps.state, {
+      appId: 'app',
+      conversationId: threadId,
+      activityId: 'act-msg',
+      direction: 'outbound',
+      legionMessageId: 'msg-1',
+    }, 10);
+    const result = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'msg-1',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [{ type: 'TextBlock', text: 'Hi @bob' }],
+      },
+    });
+    expect(result.status).toBe('success');
+    const card = sentCard(s);
+    expect(card?.body).toEqual([{ type: 'TextBlock', text: 'Hi <at>Bob</at>' }]);
+    expect(card?.msteams).toEqual({ entities: [bobEntity] });
+  });
+
+  it('leaves mention tokens literal in personal cards', async () => {
+    const s = setup({
+      participants: [assistant, alice, bob],
+      conversations: {
+        'app:alice': {
+          conversationId: 'conv-1',
+          conversationType: 'personal',
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      },
+    });
+    const result = await run(sendCardTool(s.deps), s.context, {
+      participantId: 'alice',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [{ type: 'TextBlock', text: 'Hi @bob' }],
+      },
+    });
+    expect(result.status).toBe('success');
+    const card = sentCard(s);
+    expect(card?.body).toEqual([{ type: 'TextBlock', text: 'Hi @bob' }]);
+    expect(card?.msteams).toBeUndefined();
+  });
+
+  it('enforces maxCardBytes after mention expansion', async () => {
+    const s = setup({
+      participants: [assistant, teamEng, bob],
+      options: { maxCardBytes: 140 },
+    });
+    const result = await run(sendCardTool(s.deps), s.context, {
+      participantId: 'team-eng',
+      card: {
+        type: 'AdaptiveCard',
+        version: '1.4',
+        body: [{ type: 'TextBlock', text: 'Hi @bob' }],
+      },
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('max');
+  });
+});
