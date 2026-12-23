@@ -386,6 +386,8 @@ The manifest is version `1.2.0` and includes `personal`, `groupChat`, and `team`
 
 ```sh
 npm test
+npm run build
+node scripts/smoke-card-reply.mjs
 ```
 
 A live Socket Mode integration test is available as opt-in with `LEGION_TEAMS_INTEGRATION=1` and `TEAMS_CLIENT_ID`, `TEAMS_CLIENT_SECRET`, and `TEAMS_TENANT_ID`. Do not put those credentials in source control.

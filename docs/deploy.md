@@ -94,6 +94,16 @@ node scripts/smoke-account-requests.mjs
 
 `LEGION_TEAMS_SMOKE_BASE` defaults to `http://127.0.0.1:3978`; `LEGION_TEAMS_SMOKE_PARTICIPANT` defaults to `assistant`. Set `SMOKE_DECISION=decline` to exercise the decline path. If `LEGION_TEAMS_SMOKE_LOG` points at the Legion log and the runtime logs SDK sends as `[teams-send]`, the script also verifies the prompt and review card sends; otherwise it submits without a prompt-card activity ID. The script creates a synthetic requester and a `teams-request-<id>` participant; remove them after the run if the workspace is shared.
 
+### Local card-thread reply smoke test
+
+`scripts/smoke-card-reply.mjs` exercises `teams__send_card` with `replyToMessageId` against the built connector tools, a fake Teams app, and a temporary state directory. It needs no live Teams delivery, channel, or bot credentials. Build first with `npm run build`, then run:
+
+```bash
+node scripts/smoke-card-reply.mjs
+```
+
+It verifies top-level channel cards get a `<channelId>;messageid=<activityId>` reply thread, replies to thread messages stay in the thread, replies can be updated with `teams__update_card`, Legion message-id targeting works, state persists without creating or binding a Legion conversation, mutual-exclusion and card-size limits hold, and unknown, inbound, other-bot, personal, group-chat, non-standard-channel, and channels-disabled targets are rejected without sending.
+
 ## Operations and troubleshooting
 
 - Watch for `[legion] external connector 'teams' started` in Legion logs. This only confirms connector startup, not that each bot is usable.
