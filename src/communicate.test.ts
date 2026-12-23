@@ -1231,7 +1231,7 @@ describe('runCommunicate mentions', () => {
     }));
   });
 
-  it('replays a streamed segment with mention entities before closing', async () => {
+  it('streams a mention-bearing segment as monotonic prepared text with entities', async () => {
     const stream = fakeStream();
     const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
     await runCommunicate({
@@ -1242,14 +1242,50 @@ describe('runCommunicate mentions', () => {
       userId: 'alice', botOwnerId: 'assistant', text: 'hi',
       options: options(), stream, send, mentions: groupMentions,
     });
-    expect(stream.clears).toBe(1);
+    expect(stream.clears).toBe(0);
+    expect(stream.emitted.join('')).toBe('Hi <at>Bob</at>');
+    expect(stream.emitted.join('')).not.toContain('@bob');
     expect(stream.activities).toHaveLength(1);
     expect(stream.activities[0]).toMatchObject({
-      text: 'Hi <at>Bob</at>',
+      text: '',
       entities: [bobMention],
     });
     expect(stream.messages).toEqual(['Hi <at>Bob</at>']);
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it('holds split mention tokens until they resolve instead of streaming raw @ text', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: 'Hi @bo' },
+        { type: 'text_delta', delta: 'b!' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options(), stream, send, mentions: groupMentions,
+    });
+    expect(stream.emitted).toEqual(['Hi ', '<at>Bob</at>!', '']);
+    expect(stream.messages).toEqual(['Hi <at>Bob</at>!']);
+    expect(stream.activities.at(-1)?.entities).toEqual([bobMention]);
+  });
+
+  it('does not stream a raw @ prefix while a mention at the start of a turn resolves', async () => {
+    const stream = fakeStream();
+    const send = vi.fn(async (_activity: MessageActivityInput) => undefined);
+    await runCommunicate({
+      ctx: fakeCtx([
+        { type: 'text_delta', delta: '@' },
+        { type: 'text_delta', delta: 'bob hello' },
+        { type: 'stream:done', result: { status: 'success' } },
+      ]),
+      userId: 'alice', botOwnerId: 'assistant', text: 'hi',
+      options: options(), stream, send, mentions: groupMentions,
+    });
+    expect(stream.emitted).toEqual(['<at>Bob</at> hello', '']);
+    expect(stream.messages).toEqual(['<at>Bob</at> hello']);
+    expect(stream.activities.at(-1)?.entities).toEqual([bobMention]);
   });
 
   it('uses prepared mention entities on the plain fallback after a failed stream close', async () => {

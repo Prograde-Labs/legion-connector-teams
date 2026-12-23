@@ -160,6 +160,19 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
   let streaming = Boolean(deps.stream);
   let lastDelivered: string | undefined;
   const tools = new Map<number, { name: string; args: string; displayedArgs?: string; activityId?: string }>();
+  // Raw prefix of `current` already sent to the Teams stream in this segment.
+  // Once a possible mention token (`@` or `\`) starts, the rest of the raw
+  // segment is held back until flushSegment can resolve and replay it as
+  // prepared markup. Teams rejects streamed chunks that are not monotonic
+  // extensions of what was already streamed, so a raw mention token must never
+  // reach Teams before it is resolved.
+  let streamRawEmitted = 0;
+  let streamHeld = false;
+
+  const resetStreamEmission = (): void => {
+    streamRawEmitted = 0;
+    streamHeld = false;
+  };
 
   const clearStreamText = (): void => {
     try {
@@ -280,6 +293,22 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     }
   };
 
+  /** Emit raw text up to the first possible mention/escape token; hold the rest. */
+  const emitStreamPrefix = (): void => {
+    if (!streaming || deps.options.maxDetail === 'minimal' || !deps.stream || streamHeld) return;
+    const tail = current.slice(streamRawEmitted);
+    const tokenIndex = tail.search(/[@\\]/);
+    if (tokenIndex === -1) {
+      if (tail) deps.stream.emit(tail);
+      streamRawEmitted = current.length;
+      return;
+    }
+    const prefix = tail.slice(0, tokenIndex);
+    if (prefix) deps.stream.emit(prefix);
+    streamRawEmitted += tokenIndex;
+    streamHeld = true;
+  };
+
   const flushSegment = async (rawText?: string, appendedSuffix?: string): Promise<void> => {
     // Without a streamer, keep the full text for the final fallback send.
     if (!deps.stream) return;
@@ -287,6 +316,7 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     current = '';
     if (!hasText(text)) {
       if (text && streaming) clearStreamText();
+      resetStreamEmission();
       return;
     }
     segments.push(text);
@@ -295,13 +325,16 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
     const delivered = rawText ?? text;
     // Minimal detail still segments so the final response can be selected,
     // but it never streams or closes a message.
-    if (deps.options.maxDetail === 'minimal') return;
+    if (deps.options.maxDetail === 'minimal') {
+      resetStreamEmission();
+      return;
+    }
     const preparedForAgent = prepareAgentText(text);
     const prepared = appendedSuffix ? addSuffix(preparedForAgent, appendedSuffix) : preparedForAgent;
-    const needsReplay = preparedForAgent.mentions.length > 0 || preparedForAgent.text !== text;
     // After a failed close the SDK stream may still be settling; use plain
     // sends for the rest of the turn so a stale close cannot take new text.
     if (!streaming) {
+      resetStreamEmission();
       const sent = await sendPrepared(prepared);
       if (sent.ok) {
         lastDelivered = delivered;
@@ -310,13 +343,16 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
       return;
     }
     try {
-      if (needsReplay) {
-        // Replace the streamed raw text with resolved <at> markup and entities
-        // so the SDK's final activity preserves the mention metadata.
-        clearStreamText();
-        const activity = new MessageActivityInput(prepared.text);
-        addMentionEntities(activity, prepared.mentions);
-        deps.stream?.emit(activity);
+      // The emitted raw prefix contains no @ or \, so it is unchanged by
+      // mention preparation; emit only the prepared remainder. This keeps
+      // every streamed chunk a monotonic extension of the previous one.
+      const remaining = prepared.text.slice(streamRawEmitted);
+      if (remaining) deps.stream?.emit(remaining);
+      if (prepared.mentions.length > 0) {
+        // An empty message carries entities without adding duplicate text.
+        const entityActivity = new MessageActivityInput();
+        addMentionEntities(entityActivity, prepared.mentions);
+        deps.stream?.emit(entityActivity);
       }
       const sent = await closeWithRetry();
       lastDelivered = delivered;
@@ -332,6 +368,8 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         lastDelivered = delivered;
         outboundActivityId = sent.id ?? outboundActivityId;
       }
+    } finally {
+      resetStreamEmission();
     }
   };
 
@@ -366,13 +404,14 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         break;
       case 'text_delta':
         current += chunk.delta;
-        if (streaming && deps.options.maxDetail !== 'minimal') deps.stream?.emit(chunk.delta);
+        emitStreamPrefix();
         break;
       case 'message_snapshot':
         current = chunk.content;
         if (streaming && deps.options.maxDetail !== 'minimal' && deps.stream) {
           clearStreamText();
-          if (current) deps.stream.emit(current);
+          resetStreamEmission();
+          if (current) emitStreamPrefix();
         }
         break;
       case 'tool_call_start':
@@ -424,7 +463,6 @@ export async function runCommunicate(deps: CommunicateDeps): Promise<{
         if (appendToSegment) {
           appendedSuffix = suffix;
           hintDelivered = true;
-          if (streaming) deps.stream?.emit(`\n\n${suffix}`);
         }
         await flushSegment(appendToSegment ? rawCurrent : undefined, appendedSuffix);
         await refreshToolCards();
