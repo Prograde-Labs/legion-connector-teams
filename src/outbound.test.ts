@@ -740,3 +740,147 @@ describe('deliverMessage channel option and cross-thread routing', () => {
     expect(s.send).toHaveBeenLastCalledWith('conv-new', expect.objectContaining({ text: 'hello' }));
   });
 });
+
+describe('deliverMessage mentions', () => {
+  const assistant = {
+    id: 'assistant', name: 'Assistant', type: 'agent', tools: {},
+    identities: [{ connector: 'teams-bot', externalId: 'app' }],
+  };
+  const bob = {
+    id: 'bob', name: 'Bob', type: 'user', tools: {}, status: 'active',
+    identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+  };
+
+  it.each([
+    {
+      type: 'groupChat' as const,
+      conversationId: '19:g@thread.v2',
+      target: {
+        id: 'team-eng', name: 'Engineering', type: 'user', tools: {}, status: 'active',
+        identities: [{ connector: 'teams-group', externalId: '19:g@thread.v2' }],
+      },
+    },
+    {
+      type: 'channel' as const,
+      conversationId: '19:channel@thread.tacv2',
+      target: {
+        id: 'team-general', name: 'General', type: 'user', tools: {}, status: 'active',
+        identities: [{ connector: 'teams-channel', externalId: '19:channel@thread.tacv2' }],
+      },
+    },
+  ])('resolves mentions in proactive $type deliveries', async ({ type, conversationId, target }) => {
+    const key = `app:${target.id}:${conversationId}`;
+    const s = setup([assistant, bob, target], {
+      [key]: {
+        conversationId,
+        conversationType: type,
+        externalId: conversationId,
+        updatedAt: 'now',
+      },
+    });
+    s.state.legionConversationTargets['legion-1'] = key;
+    await deliverMessage(
+      {
+        collective: s.collective,
+        state: s.state as never,
+        stateStore: { save: s.save } as never,
+        apps: s.apps as never,
+        options: resolveOptions({ stateDir: '/tmp/x', aiLabel: false }),
+      },
+      {
+        senderId: 'assistant',
+        recipientId: target.id,
+        conversationId: 'legion-1',
+        content: 'Hi @bob',
+      },
+    );
+    expect(s.send).toHaveBeenCalledWith(conversationId, expect.objectContaining({
+      text: 'Hi <at>Bob</at>',
+      entities: [{
+        type: 'mention',
+        text: '<at>Bob</at>',
+        mentioned: { id: 'aad-bob', name: 'Bob', role: 'user' },
+      }],
+    }));
+  });
+
+  it('keeps mention tokens atomic across proactive chunks and scopes entities per chunk', async () => {
+    const bobSmith = {
+      id: 'bob-smith', name: 'Bob Smith', type: 'user', tools: {}, status: 'active',
+      identities: [{ connector: 'teams', externalId: 'aad-bob-smith' }],
+    };
+    const target = {
+      id: 'team-eng', name: 'Engineering', type: 'user', tools: {}, status: 'active',
+      identities: [{ connector: 'teams-group', externalId: '19:g@thread.v2' }],
+    };
+    const conversationId = '19:g@thread.v2';
+    const key = `app:${target.id}:${conversationId}`;
+    const s = setup([assistant, bobSmith, target], {
+      [key]: {
+        conversationId,
+        conversationType: 'groupChat',
+        externalId: conversationId,
+        updatedAt: 'now',
+      },
+    });
+    s.state.legionConversationTargets['legion-1'] = key;
+    await deliverMessage(
+      {
+        collective: s.collective,
+        state: s.state as never,
+        stateStore: { save: s.save } as never,
+        apps: s.apps as never,
+        options: resolveOptions({ stateDir: '/tmp/x', aiLabel: false, maxMessageChars: 6 }),
+      },
+      {
+        senderId: 'assistant',
+        recipientId: target.id,
+        conversationId: 'legion-1',
+        content: 'Hi @Bob Smith',
+      },
+    );
+    const activities = s.send.mock.calls.map((call) => call[1] as {
+      text?: string;
+      entities?: Array<{ type?: string }>;
+    });
+    expect(activities.map((activity) => activity.text)).toEqual(['Hi ', '<at>Bob Smith</at>']);
+    expect(activities[0].entities).toBeUndefined();
+    expect(activities[1].entities).toEqual([{
+      type: 'mention',
+      text: '<at>Bob Smith</at>',
+      mentioned: { id: 'aad-bob-smith', name: 'Bob Smith', role: 'user' },
+    }]);
+  });
+
+  it('leaves mention tokens literal for personal deliveries', async () => {
+    const alice = {
+      id: 'alice', name: 'Alice', type: 'user', tools: {}, status: 'active',
+      identities: [{ connector: 'teams', externalId: 'aad-alice' }],
+    };
+    const s = setup([assistant, bob, alice], {
+      'app:alice': {
+        conversationId: 'conv-1',
+        conversationType: 'personal',
+        updatedAt: 'now',
+      },
+    });
+    await deliverMessage(
+      {
+        collective: s.collective,
+        state: s.state as never,
+        stateStore: { save: s.save } as never,
+        apps: s.apps as never,
+        options: resolveOptions({ stateDir: '/tmp/x', aiLabel: false }),
+      },
+      {
+        senderId: 'assistant',
+        recipientId: 'alice',
+        conversationId: 'legion-1',
+        content: 'Hi @bob',
+      },
+    );
+    const activity = s.send.mock.calls[0][1] as { text?: string; entities?: unknown };
+    expect(activity.text).toBe('Hi @bob');
+    expect(activity.entities).toBeUndefined();
+  });
+});

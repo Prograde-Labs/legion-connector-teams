@@ -3,7 +3,8 @@ import type { DeliveryOutcome } from '@legion-collective/core';
 import type { CollectiveLike } from './directory.js';
 import { MessageActivityInput } from '@microsoft/teams.api';
 import type { ResolvedOptions } from './options.js';
-import { chunkMarkdown, type ApprovalRequest } from './render.js';
+import type { ApprovalRequest } from './render.js';
+import { addMentionEntities, prepareChunks } from './mentions.js';
 import { describeError } from './errors.js';
 import { sendApprovalCards } from './approvals.js';
 import { recordMessage } from './tool-state.js';
@@ -161,9 +162,15 @@ export async function deliverMessage(
   }
 
   let firstChunk = true;
-  for (const chunk of chunkMarkdown(message.content, deps.options.maxMessageChars)) {
-    const activity = new MessageActivityInput(chunk);
+  for (const chunk of prepareChunks(
+    message.content,
+    deps.options.maxMessageChars,
+    deps.collective,
+    record.conversationType,
+  )) {
+    const activity = new MessageActivityInput(chunk.text);
     if (deps.options.aiLabel) activity.addAiGenerated();
+    addMentionEntities(activity, chunk.mentions);
     try {
       const sent = await app.send(record.conversationId, activity);
       const activityId = sent?.id;
