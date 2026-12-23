@@ -28,7 +28,8 @@ describe('provision-teams-bot manifest', () => {
     ));
     expect(manifest.version).toBe('1.2.0');
     expect(manifest.bots[0].scopes).toEqual(['personal', 'groupChat', 'team']);
-    expect(manifest.commandLists[0].scopes).toEqual(['personal', 'groupChat', 'team']);
+    expect(manifest.commandLists).toBeUndefined();
+    expect(manifest.bots[0].commandLists[0].scopes).toEqual(['personal', 'groupChat', 'team']);
     expect(manifest.permissions).toEqual(['identity', 'messageTeamMembers']);
   });
 });

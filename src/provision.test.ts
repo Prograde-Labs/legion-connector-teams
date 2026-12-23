@@ -82,7 +82,8 @@ esac
     const manifest = JSON.parse(await readFile(join(workspace, '.legion/teams-apps/assistant/manifest.json'), 'utf8'));
     expect(manifest.bots).toEqual([expect.objectContaining({ botId: appId, scopes: ['personal', 'groupChat', 'team'] })]);
     expect(manifest.version).toBe('1.2.0');
-    expect(manifest.commandLists).toEqual([
+    expect(manifest.commandLists).toBeUndefined();
+    expect(manifest.bots[0].commandLists).toEqual([
       {
         scopes: ['personal', 'groupChat', 'team'],
         commands: [

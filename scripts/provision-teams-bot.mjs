@@ -120,22 +120,27 @@ const manifest = {
     full: `Legion agent ${participant.name} on Microsoft Teams.`,
   },
   accentColor: '#5865F2',
-  bots: [{ botId: appId, scopes: ['personal', 'groupChat', 'team'], supportsFiles: false, isNotificationOnly: false }],
+  bots: [{
+    botId: appId,
+    scopes: ['personal', 'groupChat', 'team'],
+    supportsFiles: false,
+    isNotificationOnly: false,
+    commandLists: [
+      {
+        scopes: ['personal', 'groupChat', 'team'],
+        commands: [
+          { title: 'new', description: 'Start a new conversation' },
+          { title: 'switch', description: 'List and switch to an existing conversation' },
+          { title: 'compact', description: 'Compact this conversation' },
+          { title: 'context', description: 'Show usage and context details' },
+          { title: 'whoami', description: 'Show identity and chat details' },
+          { title: 'pair', description: 'Pair a pending Teams identity' },
+          { title: 'help', description: 'List commands' },
+        ],
+      },
+    ],
+  }],
   permissions: ['identity', 'messageTeamMembers'],
-  commandLists: [
-    {
-      scopes: ['personal', 'groupChat', 'team'],
-      commands: [
-        { title: 'new', description: 'Start a new conversation' },
-        { title: 'switch', description: 'List and switch to an existing conversation' },
-        { title: 'compact', description: 'Compact this conversation' },
-        { title: 'context', description: 'Show usage and context details' },
-        { title: 'whoami', description: 'Show identity and chat details' },
-        { title: 'pair', description: 'Pair a pending Teams identity' },
-        { title: 'help', description: 'List commands' },
-      ],
-    },
-  ],
   validDomains: [],
 };
 
