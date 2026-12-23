@@ -2,7 +2,7 @@ import type { BotPool, TeamsAppLike } from './bot-pool.js';
 import type { CollectiveLike, DirectoryParticipant } from './directory.js';
 import { describeError } from './errors.js';
 import type { ResolvedOptions } from './options.js';
-import type { ConversationType, StateStore, TeamsState } from './state.js';
+import type { ConversationRecord, ConversationType, StateStore, TeamsState } from './state.js';
 import { lookupMessageByActivityId, lookupMessageByLegionId } from './tool-state.js';
 
 export interface TeamsToolDeps {
@@ -57,6 +57,51 @@ function conversationForApp(
   return undefined;
 }
 
+function channelIdFromThreadConversationId(conversationId: string): string | undefined {
+  const marker = ';messageid=';
+  const index = conversationId.toLowerCase().indexOf(marker);
+  if (index <= 0) return undefined;
+  const channelId = conversationId.slice(0, index).trim();
+  return channelId ? channelId : undefined;
+}
+
+function channelRecordMatchingChannelId(
+  state: TeamsState,
+  appId: string,
+  channelId: string,
+): ConversationRecord | undefined {
+  for (const [key, record] of Object.entries(state.conversations)) {
+    if (!key.startsWith(`${appId}:`) || record.conversationType !== 'channel') continue;
+    if (
+      record.channelId === channelId ||
+      record.externalId === channelId ||
+      record.conversationId === channelId
+    ) {
+      return record;
+    }
+  }
+  return undefined;
+}
+
+function channelRecordForMessage(
+  state: TeamsState,
+  appId: string,
+  conversationId: string,
+): ConversationRecord | undefined {
+  let fallback: ConversationRecord | undefined;
+  for (const [key, record] of Object.entries(state.conversations)) {
+    if (!key.startsWith(`${appId}:`) || record.conversationId !== conversationId) continue;
+    if (record.conversationType === 'channel') return record;
+    if (!fallback) fallback = record;
+  }
+  if (fallback) return fallback;
+
+  const channelId = channelIdFromThreadConversationId(conversationId);
+  return channelId === undefined
+    ? undefined
+    : channelRecordMatchingChannelId(state, appId, channelId);
+}
+
 function isDisabledChannel(
   deps: TeamsToolDeps,
   appId: string,
@@ -64,7 +109,10 @@ function isDisabledChannel(
 ): boolean {
   if (deps.options.channels) return false;
   const key = conversationForApp(deps.state, appId, conversationId);
-  return key !== undefined && deps.state.conversations[key]?.conversationType === 'channel';
+  if (key !== undefined) return deps.state.conversations[key]?.conversationType === 'channel';
+  const channelId = channelIdFromThreadConversationId(conversationId);
+  return channelId !== undefined &&
+    channelRecordMatchingChannelId(deps.state, appId, channelId) !== undefined;
 }
 
 const channelDisabledError = (conversationId: string): string =>
@@ -344,4 +392,93 @@ export function resolveMessageTarget(
   }
 
   return fail(`message '${args.messageId}' not found`);
+}
+
+function channelParticipantChannelId(
+  deps: TeamsToolDeps,
+  conversationId: string,
+): string | undefined {
+  const candidate = channelIdFromThreadConversationId(conversationId) ?? conversationId.trim();
+  if (!candidate) return undefined;
+  for (const participant of deps.collective.list()) {
+    if ((participant.status ?? 'active') === 'retired') continue;
+    const identity = participant.identities?.find(
+      (item) => item.connector === 'teams-channel' && item.externalId === candidate,
+    );
+    if (identity) return identity.externalId;
+  }
+  return undefined;
+}
+
+export interface ReplyTarget {
+  /** Thread conversation id the reply is delivered to. */
+  conversationId: string;
+  channelId: string;
+}
+
+export function resolveReplyTarget(
+  deps: TeamsToolDeps,
+  appId: string,
+  replyToMessageId: string,
+): Resolved<ReplyTarget> {
+  const message = resolveMessageTarget(deps, appId, {
+    messageId: replyToMessageId,
+    direction: 'outbound',
+  });
+  if (!message.ok) {
+    if (message.error.endsWith(' not found')) {
+      const other = Object.values(deps.state.messages).find(
+        (record) => record.activityId === replyToMessageId && record.appId !== appId,
+      );
+      if (other) return fail(`message '${replyToMessageId}' belongs to another bot`);
+    }
+    return message;
+  }
+
+  const conversationId = message.value.conversationId.trim();
+  const record = channelRecordForMessage(deps.state, appId, conversationId);
+  const collectiveChannelId = record === undefined
+    ? channelParticipantChannelId(deps, conversationId)
+    : undefined;
+
+  if (record === undefined && collectiveChannelId === undefined) {
+    return fail(`message '${replyToMessageId}' is not in a standard channel`);
+  }
+  if (record !== undefined && record.conversationType !== 'channel') {
+    return fail(
+      `message '${replyToMessageId}' is in a ${record.conversationType} conversation; ` +
+      'replies can only target standard channel messages',
+    );
+  }
+  if (record !== undefined && record.channelType !== undefined && record.channelType !== 'standard') {
+    return fail(`channel '${record.channelId ?? conversationId}' is not a standard channel`);
+  }
+  if (!deps.options.channels) {
+    return fail(channelDisabledError(conversationId));
+  }
+
+  const threadChannelId = channelIdFromThreadConversationId(conversationId);
+  if (threadChannelId !== undefined) {
+    const recordChannelId = record?.channelId?.trim() ?? collectiveChannelId;
+    if (recordChannelId !== undefined && recordChannelId !== threadChannelId) {
+      return fail(`message '${replyToMessageId}' does not match its channel route`);
+    }
+    return succeed({ conversationId, channelId: threadChannelId });
+  }
+
+  const channelId = record?.channelId?.trim() ||
+    record?.externalId?.trim() ||
+    collectiveChannelId ||
+    conversationId;
+  if (record !== undefined && conversationId !== channelId) {
+    return fail(`message '${replyToMessageId}' does not match its channel route`);
+  }
+  const activityId = message.value.activityId.trim();
+  if (!activityId) {
+    return fail(`message '${replyToMessageId}' has no Teams activity id`);
+  }
+  return succeed({
+    conversationId: `${channelId};messageid=${activityId}`,
+    channelId,
+  });
 }
