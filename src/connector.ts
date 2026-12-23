@@ -43,7 +43,7 @@ import { buildResultCard } from './result-card.js';
 import { decidedApprovalCard, runningCard, type ApprovalRequest } from './render.js';
 import { resolveOptions, type ResolvedOptions, type TeamsConnectorOptions } from './options.js';
 import { SerialQueue } from './serialize.js';
-import { StateStore, type TeamsState } from './state.js';
+import { StateStore, type ConversationType, type TeamsState } from './state.js';
 import { unsupportedChatText } from './supported-types.js';
 import { buildTeamsTools } from './tools.js';
 
@@ -226,6 +226,12 @@ export class TeamsConnector implements Connector {
     if (conversationType === 'channel' && hasUnsupportedChannelType(context.activity)) {
       return messageResponse('Only standard channels are supported.');
     }
+    const mentionConversationType: ConversationType | undefined =
+      conversationType === 'personal' ||
+      conversationType === 'groupChat' ||
+      conversationType === 'channel'
+        ? conversationType
+        : undefined;
     const aadObjectId = readTeamsId(context.activity.from);
     const participant = aadObjectId ? findTeamsActor(this.deps.collective, aadObjectId) : undefined;
     if (!participant) return messageResponse('Not registered.');
@@ -318,7 +324,10 @@ export class TeamsConnector implements Connector {
           const resumed = (result.data as { resumed?: ResumedItem[] } | undefined)?.resumed;
           if (resumed?.length) {
             try {
-              await sendResumed(resumed, send, aiLabel);
+              await sendResumed(resumed, send, aiLabel, {
+                collective: this.deps.collective,
+                conversationType: mentionConversationType,
+              });
             } catch (error) {
               console.error('Teams resumed delivery failed', describeError(error));
             }

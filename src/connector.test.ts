@@ -350,6 +350,65 @@ describe('TeamsConnector', () => {
     } finally { await connector.stop(); }
   });
 
+  it('resolves mentions in resumed group approval replies', async () => {
+    const { app, deps, participants } = setup();
+    participants.push({
+      id: 'bob', name: 'Bob', type: 'user', tools: {}, status: 'active',
+      identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+    });
+    const factory = vi.fn<TeamsAppFactory>(() => app);
+    const dir = await mkdtemp(join(tmpdir(), 'teams-approval-mentions-'));
+    const connector = new TeamsConnector(
+      { stateDir: dir, transport: 'socket' },
+      deps,
+      factory,
+    );
+    const callTool = vi.fn(async () => ({
+      result: {
+        status: 'success',
+        data: {
+          results: [{ approvalId: 'ap-1', outcome: 'approve' }],
+          resumed: [{ conversationId: 'c1', response: 'Hi @bob' }],
+        },
+      },
+    }));
+    await connector.start({ callTool } as never);
+    try {
+      const [entry, handlers] = factory.mock.calls[0];
+      const send = vi.fn();
+      await handlers.onApproval(entry, {
+        send,
+        activity: {
+          from: { aadObjectId: 'aad-1', name: 'Alice' },
+          channelData: { tenant: { id: 't' } },
+          conversation: { conversationType: 'groupChat' },
+          value: {
+            action: {
+              data: {
+                approvalId: 'ap-1',
+                tool: 'file_write',
+                argsText: '{}',
+                requesterId: 'assistant',
+              },
+            },
+          },
+        },
+      } as never, 'approve');
+      await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
+      expect(send.mock.calls[0][0]).toMatchObject({
+        text: 'Hi <at>Bob</at>',
+        entities: [
+          expect.objectContaining({ additionalType: ['AIGeneratedContent'] }),
+          {
+            type: 'mention',
+            text: '<at>Bob</at>',
+            mentioned: { id: 'aad-bob', name: 'Bob', role: 'user' },
+          },
+        ],
+      });
+    } finally { await connector.stop(); }
+  });
+
   it('rejects group approval actions when group chats are disabled', async () => {
     const { app, deps } = setup();
     const factory = vi.fn<TeamsAppFactory>(() => app);

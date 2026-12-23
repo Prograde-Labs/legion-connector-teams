@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { handleApprovalAction, sendApprovalCards, sendResumed } from './approvals.js';
+import type { CollectiveLike } from './directory.js';
 import type { ConnectorContext } from '@legion-collective/core';
 
 describe('approvals', () => {
@@ -44,5 +45,51 @@ describe('approvals', () => {
       decisions: [{ approvalId: 'ap-1', decision: 'approve' }],
     });
     expect(result.status).toBe('success');
+  });
+
+  it('resumes with mention expansion for eligible conversations', async () => {
+    const collective = {
+      list: () => [{
+        id: 'bob', name: 'Bob', status: 'active',
+        identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+      }],
+      get: () => undefined,
+      findByIdentity: () => undefined,
+    } as unknown as CollectiveLike;
+    const send = vi.fn(async (_activity: unknown) => undefined);
+    await sendResumed(
+      [{ conversationId: 'c1', response: 'Hi @bob' }],
+      send,
+      false,
+      { collective, conversationType: 'groupChat' },
+    );
+    expect(send.mock.calls[0][0]).toMatchObject({
+      text: 'Hi <at>Bob</at>',
+      entities: [{
+        type: 'mention',
+        text: '<at>Bob</at>',
+        mentioned: { id: 'aad-bob', name: 'Bob', role: 'user' },
+      }],
+    });
+  });
+
+  it('keeps resumed mention tokens literal in personal chats', async () => {
+    const collective = {
+      list: () => [{
+        id: 'bob', name: 'Bob', status: 'active',
+        identities: [{ connector: 'teams', externalId: 'aad-bob' }],
+      }],
+      get: () => undefined,
+      findByIdentity: () => undefined,
+    } as unknown as CollectiveLike;
+    const send = vi.fn(async (_activity: unknown) => undefined);
+    await sendResumed(
+      [{ conversationId: 'c1', response: 'Hi @bob' }],
+      send,
+      false,
+      { collective, conversationType: 'personal' },
+    );
+    expect(send.mock.calls[0][0]).toMatchObject({ text: 'Hi @bob' });
+    expect((send.mock.calls[0][0] as { entities?: unknown }).entities).toBeUndefined();
   });
 });

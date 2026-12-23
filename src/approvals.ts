@@ -1,6 +1,11 @@
 import type { ConnectorContext, ToolResult } from '@legion-collective/core';
 import { MessageActivityInput } from '@microsoft/teams.api';
-import { approvalCard, sendText, type ApprovalRequest } from './render.js';
+import { approvalCard, type ApprovalRequest } from './render.js';
+import {
+  addMentionEntities,
+  prepareText,
+  type MentionContext,
+} from './mentions.js';
 
 export function isAwaitingApproval(result: ToolResult): boolean {
   return result.status === 'pending_approval' ||
@@ -30,9 +35,18 @@ export async function sendResumed(
   resumed: ResumedItem[],
   send: (activity: MessageActivityInput) => Promise<unknown>,
   aiLabel: boolean,
+  mentions?: MentionContext,
 ): Promise<void> {
   for (const item of resumed) {
-    if (item.response) await sendText(send, aiLabel, item.response);
+    if (item.response) {
+      const prepared = mentions
+        ? prepareText(item.response, mentions.collective, mentions.conversationType)
+        : { text: item.response, mentions: [] };
+      const activity = new MessageActivityInput(prepared.text);
+      if (aiLabel) activity.addAiGenerated();
+      addMentionEntities(activity, prepared.mentions);
+      await send(activity);
+    }
     if (item.approvalRequests?.length) await sendApprovalCards(item.approvalRequests, send);
   }
 }
