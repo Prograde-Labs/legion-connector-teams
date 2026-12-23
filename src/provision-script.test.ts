@@ -26,9 +26,12 @@ describe('provision-teams-bot manifest', () => {
       join(workspace, '.legion/teams-apps/assistant/manifest.json'),
       'utf8',
     ));
+    expect(manifest.manifestVersion).toBe('1.25');
     expect(manifest.version).toBe('1.2.0');
+    expect(manifest.supportsChannelFeatures).toBe('tier1');
     expect(manifest.bots[0].scopes).toEqual(['personal', 'groupChat', 'team']);
-    expect(manifest.commandLists[0].scopes).toEqual(['personal', 'groupChat', 'team']);
+    expect(manifest.commandLists).toBeUndefined();
+    expect(manifest.bots[0].commandLists[0].scopes).toEqual(['personal', 'groupChat', 'team']);
     expect(manifest.permissions).toEqual(['identity', 'messageTeamMembers']);
   });
 });

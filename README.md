@@ -207,7 +207,7 @@ The connector contributes four Teams tools (controlled by the `tools` option):
 
 | Tool | Parameters | Purpose |
 | --- | --- | --- |
-| `teams__send_card` | `card` (required Adaptive Card object, schema 1.4+), exactly one of `participantId` or `conversationId`, optional `fallbackText`, optional `aiLabel`, optional `buttons` | Send an Adaptive Card. A `teams-channel` `participantId` starts a top-level channel post; a recorded channel thread `conversationId` posts into that thread. Cards larger than `maxCardBytes` are rejected. Buttons run granted tools as the clicking user. Returns the conversation and activity IDs. |
+| `teams__send_card` | `card` (required Adaptive Card object, schema 1.4+), exactly one of `participantId`, `conversationId`, or `replyToMessageId`, optional `fallbackText`, optional `aiLabel`, optional `buttons` | Send an Adaptive Card. A `teams-channel` `participantId` starts a top-level channel post; a recorded channel thread `conversationId` posts into that thread. `replyToMessageId` (a Legion message id or Teams activity id of a channel message the caller's bot sent) posts in that message's thread, starting the thread when the message was top-level. Cards larger than `maxCardBytes` are rejected. Buttons run granted tools as the clicking user. Returns the conversation and activity IDs. |
 | `teams__update_card` | `messageId` (required Legion message id or Teams activity id), optional `conversationId`, `card` (required complete Adaptive Card object, schema 1.4+), optional `fallbackText`, optional `aiLabel`, optional `buttons` | Replace the card on an existing message the caller's bot sent. The supplied card is the complete card: text, summary, and actions not present are removed. With `buttons`, the card's existing actions plus the new buttons must total at most 6. Cards larger than `maxCardBytes` are rejected. Returns the conversation and activity IDs. |
 | `teams__post_reaction` | `messageId` (required), `reaction` (required, e.g. `like`, `heart`, `1f440_eyes`, `launch`), optional `conversationId`, optional `remove` | Add or, with `remove: true`, remove an emoji reaction on a message. |
 | `teams__list_conversations` | optional `conversationType` (`personal`, `groupChat`, or `channel`), optional `limit` (1–200, default 50) | List the Teams conversations known to the caller's bot, most recently updated first. Channel records include `channelId`, `channelName`, `channelType`, `teamId`, `teamName`, and `rootMessageId` when present. |
@@ -297,7 +297,7 @@ tool buttons.
 
 **Targeting.**
 
-- `teams__send_card` takes either a `participantId` (a user or group participant, resolved the same way as outbound `communicate`) or a raw `conversationId` that belongs to the caller's bot.
+- `teams__send_card` takes one of a `participantId` (a user or group participant, resolved the same way as outbound `communicate`), a raw `conversationId` that belongs to the caller's bot, or a `replyToMessageId`. `replyToMessageId` accepts a Legion message id or Teams activity id recorded as an outbound message from the caller's bot in a standard channel; it posts to `<channelId>;messageid=<activityId>` for a top-level post or to the existing thread id when the message is already in a thread. It is mutually exclusive with `participantId` and `conversationId`, requires `channels` enabled, rejects personal, group-chat, inbound, unknown, and other-bot messages, and returns the thread conversation id and new activity id so the reply can be updated with `teams__update_card`. It does not create or bind a Legion conversation; a later @mention in the thread follows the normal inbound path.
 - `teams__post_reaction` accepts a Legion message ID or a Teams activity ID as `messageId`. A raw activity ID that the connector has not recorded also needs `conversationId`.
 - `teams__update_card` accepts a Legion message ID or a Teams activity ID as `messageId`, plus an optional `conversationId` for a raw activity ID the connector has not recorded. Only messages the caller's bot sent can be updated; recorded inbound messages are rejected.
 - Reactions by Legion message ID only work on messages the connector recorded: the last streamed text segment of a turn and `deliverMessage` sends. Earlier narration segments, approval cards, and `reply()` fallbacks are not recorded.
@@ -319,11 +319,26 @@ It is part of the `cards` tool group and is enabled with `tools: ["cards"]`
 alongside `teams__send_card`; a deployment that enables only `reactions` or
 `list` does not get it.
 
-Use the `activityId` returned by `teams__send_card` as `messageId`. The card you
+Use the `activityId` returned by `teams__send_card` as `messageId`. The same
+works for a thread reply sent with `replyToMessageId`: update it with the
+reply's returned `activityId`. The card you
 pass is the complete new card: body text, attachments, summary, and actions not
 resent are removed, which is how you disable a button after a click. Pass
 `fallbackText` and `aiLabel` again if you want them preserved. If `messageId` is
 a raw activity id the connector has not recorded, also pass `conversationId`.
+
+To reply in the thread of a top-level channel card the bot posted:
+
+```json
+{
+  "replyToMessageId": "act-123",
+  "card": { "type": "AdaptiveCard", "version": "1.4", "body": [] }
+}
+```
+
+`replyToMessageId` is mutually exclusive with `participantId` and
+`conversationId`. It only controls where the card is delivered and does not
+create or bind a Legion conversation.
 
 With `buttons`, the card's existing actions plus the new buttons must total at
 most 6. The serialized card is subject to `maxCardBytes`, as with
@@ -365,12 +380,14 @@ Use `--force` to register a new bot and replace the identity in the participant 
 
 Install each generated app manually in Teams using the printed install link or package. If SecretStore setup fails after app creation, credentials remain in the environment file; follow the script's recovery message before rerunning to avoid duplicate registrations.
 
-The manifest is version `1.2.0` and includes `personal`, `groupChat`, and `team` scopes for both the bot and its command list. It declares no RSC permissions. Existing installs must be re-uploaded or upgraded to gain the `team` scope and become installable in a team; rerun the provisioning script for each bot and upload or update the generated package.
+The app manifest is version `1.2.0` on manifest schema `1.25` with `supportsChannelFeatures: "tier1"`, and includes `personal`, `groupChat`, and `team` scopes for both the bot and its command list. It declares no RSC permissions. Existing installs must be re-uploaded or upgraded to gain the `team` scope and become installable in a team; rerun the provisioning script for each bot and upload or update the generated package.
 
 ## Testing
 
 ```sh
 npm test
+npm run build
+node scripts/smoke-card-reply.mjs
 ```
 
 A live Socket Mode integration test is available as opt-in with `LEGION_TEAMS_INTEGRATION=1` and `TEAMS_CLIENT_ID`, `TEAMS_CLIENT_SECRET`, and `TEAMS_TENANT_ID`. Do not put those credentials in source control.

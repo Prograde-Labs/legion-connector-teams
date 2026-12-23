@@ -6,6 +6,7 @@ import {
   resolveCallerBot,
   resolveConversationTarget,
   resolveMessageTarget,
+  resolveReplyTarget,
   type TeamsToolDeps,
 } from './tool-targets.js';
 import { toolButtonActions, type ToolButtonSpec } from './render.js';
@@ -103,7 +104,8 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
   return {
     name: 'teams__send_card',
     description:
-      "Send an Adaptive Card to a Teams conversation through the caller's Teams bot. " +
+      "Send an Adaptive Card to a Teams conversation through the caller's Teams bot, " +
+      'or reply in the thread of a channel message it sent. ' +
       'Optional buttons run granted tools as the clicking user.',
     parameters: {
       type: 'object',
@@ -115,6 +117,12 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
         conversationId: {
           type: 'string',
           description: "Raw Teams conversation id; must belong to the caller's bot",
+        },
+        replyToMessageId: {
+          type: 'string',
+          description:
+            'Legion message id or Teams activity id of a channel message the caller\'s bot sent; ' +
+            'posts the card in that message\'s thread',
         },
         card: {
           type: 'object',
@@ -160,18 +168,37 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
         typeof raw.conversationId === 'string' && raw.conversationId.trim()
           ? raw.conversationId.trim()
           : undefined;
-      if ((participantId === undefined) === (conversationId === undefined)) {
+      const replyToMessageId =
+        typeof raw.replyToMessageId === 'string' && raw.replyToMessageId.trim()
+          ? raw.replyToMessageId.trim()
+          : undefined;
+      if (replyToMessageId !== undefined) {
+        if (participantId !== undefined || conversationId !== undefined) {
+          return fail(
+            'teams__send_card: replyToMessageId is mutually exclusive with participantId and ' +
+            'conversationId; exactly one target is required',
+          );
+        }
+      } else if ((participantId === undefined) === (conversationId === undefined)) {
         return fail('teams__send_card: exactly one of participantId or conversationId is required');
       }
 
       const caller = resolveCallerBot(deps, context.participant.id);
       if (!caller.ok) return fail(caller.error);
 
-      const target = await resolveConversationTarget(deps, caller.value.appId, caller.value.app, {
-        participantId,
-        conversationId,
-      });
-      if (!target.ok) return fail(target.error);
+      let targetConversationId: string;
+      if (replyToMessageId !== undefined) {
+        const reply = resolveReplyTarget(deps, caller.value.appId, replyToMessageId);
+        if (!reply.ok) return fail(reply.error);
+        targetConversationId = reply.value.conversationId;
+      } else {
+        const target = await resolveConversationTarget(deps, caller.value.appId, caller.value.app, {
+          participantId,
+          conversationId,
+        });
+        if (!target.ok) return fail(target.error);
+        targetConversationId = target.value.conversationId;
+      }
 
       const prepared = prepareCard(
         card as Record<string, unknown>,
@@ -191,7 +218,7 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
 
       let sent: { id?: string };
       try {
-        sent = await caller.value.app.send(target.value.conversationId, activity);
+        sent = await caller.value.app.send(targetConversationId, activity);
       } catch (error) {
         return fail(`teams__send_card: ${describeError(error)}`);
       }
@@ -202,7 +229,7 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
           deps.state,
           {
             appId: caller.value.appId,
-            conversationId: target.value.conversationId,
+            conversationId: targetConversationId,
             activityId,
             direction: 'outbound',
           },
@@ -212,7 +239,7 @@ export function sendCardTool(deps: TeamsToolDeps): Tool {
       await saveQuietly(deps);
 
       return ok({
-        conversationId: target.value.conversationId,
+        conversationId: targetConversationId,
         ...(activityId === undefined ? {} : { activityId }),
       });
     },

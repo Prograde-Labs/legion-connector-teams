@@ -357,6 +357,322 @@ describe('teams__send_card', () => {
       channelId: '19:channel@thread.tacv2',
     });
   });
+
+  it('replies in the thread of a top-level channel card and keeps replies there', async () => {
+    const channelId = '19:channel@thread.tacv2';
+    const s = setup({
+      participants: [
+        { id: 'assistant', identities: [{ connector: 'teams-bot', externalId: 'app' }] },
+        { id: 'team-general', identities: [{ connector: 'teams-channel', externalId: channelId }] },
+      ],
+    });
+    const card = { type: 'AdaptiveCard', version: '1.4', body: [] };
+    const original = await run(sendCardTool(s.deps), s.context, {
+      participantId: 'team-general',
+      card,
+    });
+    const originalActivityId = (original.data as { activityId: string }).activityId;
+    const threadId = `${channelId};messageid=${originalActivityId}`;
+
+    const reply = await run(sendCardTool(s.deps), s.context, {
+      replyToMessageId: originalActivityId,
+      card,
+    });
+    expect(reply.status).toBe('success');
+    expect(s.sent[1]?.conversationId).toBe(threadId);
+    expect(reply.data).toMatchObject({ conversationId: threadId, activityId: 'act-2' });
+    expect(s.deps.state.messages['app:act-2']).toMatchObject({
+      conversationId: threadId,
+      activityId: 'act-2',
+      direction: 'outbound',
+    });
+
+    const followUp = await run(sendCardTool(s.deps), s.context, {
+      replyToMessageId: 'act-2',
+      card,
+    });
+    expect(followUp.status).toBe('success');
+    expect(followUp.data).toMatchObject({ conversationId: threadId, activityId: 'act-3' });
+    expect(s.sent[2]?.conversationId).toBe(threadId);
+
+    const updated = await run(updateCardTool(s.deps), s.context, {
+      messageId: 'act-2',
+      card: { type: 'AdaptiveCard', version: '1.4', body: [{ type: 'TextBlock', text: 'Updated' }] },
+    });
+    expect(updated.status).toBe('success');
+    expect(s.sent[3]?.conversationId).toBe(threadId);
+    expect((s.sent[3]?.activity as { id?: string }).id).toBe('act-2');
+    expect(s.deps.state.legionConversations).toEqual({});
+    expect(s.deps.state.legionConversationTargets).toEqual({});
+  });
+
+  it('replies using a Legion message id of a recorded top-level channel message', async () => {
+    const channelId = '19:channel@thread.tacv2';
+    const s = setup({
+      conversations: {
+        [`app:team-general:${channelId}`]: {
+          conversationId: channelId,
+          conversationType: 'channel',
+          externalId: channelId,
+          channelId,
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(
+      s.deps.state,
+      {
+        appId: 'app',
+        conversationId: channelId,
+        activityId: 'act-top',
+        direction: 'outbound',
+        legionMessageId: 'msg-top',
+      },
+      10,
+    );
+    const result = await run(sendCardTool(s.deps), s.context, {
+      replyToMessageId: 'msg-top',
+      card: { type: 'AdaptiveCard', version: '1.4', body: [] },
+    });
+    expect(result.status).toBe('success');
+    expect(s.sent[0]?.conversationId).toBe(`${channelId};messageid=act-top`);
+    expect(result.data).toMatchObject({
+      conversationId: `${channelId};messageid=act-top`,
+      activityId: 'act-1',
+    });
+  });
+
+  it('replies in an existing recorded channel thread', async () => {
+    const channelId = '19:channel@thread.tacv2';
+    const threadId = `${channelId};messageid=root`;
+    const s = setup({
+      conversations: {
+        [`app:team-general:${threadId}`]: {
+          conversationId: threadId,
+          conversationType: 'channel',
+          externalId: channelId,
+          channelId,
+          channelType: 'standard',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(
+      s.deps.state,
+      {
+        appId: 'app',
+        conversationId: threadId,
+        activityId: 'act-in-thread',
+        direction: 'outbound',
+      },
+      10,
+    );
+    const result = await run(sendCardTool(s.deps), s.context, {
+      replyToMessageId: 'act-in-thread',
+      card: { type: 'AdaptiveCard', version: '1.4', body: [] },
+    });
+    expect(result.status).toBe('success');
+    expect(s.sent[0]?.conversationId).toBe(threadId);
+    expect(result.data).toMatchObject({ conversationId: threadId, activityId: 'act-1' });
+  });
+
+  it('rejects replyToMessageId combined with participantId or conversationId', async () => {
+    const s = setup();
+    const card = { type: 'AdaptiveCard', version: '1.4', body: [] };
+    for (const args of [
+      { participantId: 'alice', replyToMessageId: 'act-1', card },
+      { conversationId: 'conv-1', replyToMessageId: 'act-1', card },
+    ]) {
+      const result = await run(sendCardTool(s.deps), s.context, args);
+      expect(result.status).toBe('error');
+      expect(result.error).toContain('mutually exclusive');
+      expect(result.error).toContain('exactly one');
+    }
+    expect(s.sent).toHaveLength(0);
+  });
+
+  it('rejects unknown, inbound, and other-bot reply targets', async () => {
+    const channelId = '19:channel@thread.tacv2';
+    const channelConversation: TeamsState['conversations'] = {
+      [`app:team-general:${channelId}`]: {
+        conversationId: channelId,
+        conversationType: 'channel',
+        externalId: channelId,
+        channelId,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+      },
+    };
+    const card = { type: 'AdaptiveCard', version: '1.4', body: [] };
+
+    const unknown = setup({ conversations: channelConversation });
+    const unknownResult = await run(sendCardTool(unknown.deps), unknown.context, {
+      replyToMessageId: 'missing',
+      card,
+    });
+    expect(unknownResult.status).toBe('error');
+    expect(unknownResult.error).toContain('not found');
+    expect(unknown.sent).toHaveLength(0);
+
+    const inbound = setup({ conversations: channelConversation });
+    recordMessage(inbound.deps.state, {
+      appId: 'app',
+      conversationId: channelId,
+      activityId: 'act-inbound',
+      direction: 'inbound',
+    }, 10);
+    const inboundResult = await run(sendCardTool(inbound.deps), inbound.context, {
+      replyToMessageId: 'act-inbound',
+      card,
+    });
+    expect(inboundResult.status).toBe('error');
+    expect(inboundResult.error).toContain('was not sent by');
+    expect(inbound.sent).toHaveLength(0);
+
+    const otherBot = setup();
+    recordMessage(otherBot.deps.state, {
+      appId: 'other-bot',
+      conversationId: channelId,
+      activityId: 'act-other-bot',
+      direction: 'outbound',
+    }, 10);
+    const otherBotResult = await run(sendCardTool(otherBot.deps), otherBot.context, {
+      replyToMessageId: 'act-other-bot',
+      card,
+    });
+    expect(otherBotResult.status).toBe('error');
+    expect(otherBotResult.error).toContain('another bot');
+    expect(otherBot.sent).toHaveLength(0);
+  });
+
+  it('rejects replies to personal and group-chat messages with a clear error', async () => {
+    const card = { type: 'AdaptiveCard', version: '1.4', body: [] };
+    const personal = setup({
+      conversations: {
+        'app:alice': {
+          conversationId: 'conv-1',
+          conversationType: 'personal',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(personal.deps.state, {
+      appId: 'app',
+      conversationId: 'conv-1',
+      activityId: 'act-personal',
+      direction: 'outbound',
+    }, 10);
+    const personalResult = await run(sendCardTool(personal.deps), personal.context, {
+      replyToMessageId: 'act-personal',
+      card,
+    });
+    expect(personalResult.status).toBe('error');
+    expect(personalResult.error).toContain('personal');
+    expect(personalResult.error).toContain('channel');
+    expect(personal.sent).toHaveLength(0);
+
+    const group = setup({
+      conversations: {
+        'app:team-eng:19:g@thread.v2': {
+          conversationId: '19:g@thread.v2',
+          conversationType: 'groupChat',
+          externalId: '19:g@thread.v2',
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      },
+    });
+    recordMessage(group.deps.state, {
+      appId: 'app',
+      conversationId: '19:g@thread.v2',
+      activityId: 'act-group',
+      direction: 'outbound',
+    }, 10);
+    const groupResult = await run(sendCardTool(group.deps), group.context, {
+      replyToMessageId: 'act-group',
+      card,
+    });
+    expect(groupResult.status).toBe('error');
+    expect(groupResult.error).toContain('groupChat');
+    expect(groupResult.error).toContain('channel');
+    expect(group.sent).toHaveLength(0);
+  });
+
+  it('rejects non-standard channels and disabled channels without sending', async () => {
+    const channelId = '19:channel@thread.tacv2';
+    const card = { type: 'AdaptiveCard', version: '1.4', body: [] };
+    const setupChannel = (options: Record<string, unknown> = {}, channelType?: string) =>
+      setup({
+        conversations: {
+          [`app:team-general:${channelId}`]: {
+            conversationId: channelId,
+            conversationType: 'channel',
+            externalId: channelId,
+            channelId,
+            ...(channelType === undefined ? {} : { channelType }),
+            updatedAt: '2026-12-01T00:00:00.000Z',
+          },
+        },
+        options,
+      });
+
+    const privateChannel = setupChannel({}, 'private');
+    recordMessage(privateChannel.deps.state, {
+      appId: 'app',
+      conversationId: channelId,
+      activityId: 'act-private',
+      direction: 'outbound',
+    }, 10);
+    const privateResult = await run(sendCardTool(privateChannel.deps), privateChannel.context, {
+      replyToMessageId: 'act-private',
+      card,
+    });
+    expect(privateResult.status).toBe('error');
+    expect(privateResult.error).toContain('not a standard channel');
+    expect(privateChannel.sent).toHaveLength(0);
+
+    const disabled = setupChannel({ channels: false });
+    recordMessage(disabled.deps.state, {
+      appId: 'app',
+      conversationId: channelId,
+      activityId: 'act-disabled',
+      direction: 'outbound',
+    }, 10);
+    const disabledResult = await run(sendCardTool(disabled.deps), disabled.context, {
+      replyToMessageId: 'act-disabled',
+      card,
+    });
+    expect(disabledResult.status).toBe('error');
+    expect(disabledResult.error).toContain('channels are disabled');
+    expect(disabled.sent).toHaveLength(0);
+  });
+
+  it('still enforces card limits when replying to a channel thread', async () => {
+    const channelId = '19:channel@thread.tacv2';
+    const s = setup({
+      conversations: {
+        [`app:team-general:${channelId}`]: {
+          conversationId: channelId,
+          conversationType: 'channel',
+          externalId: channelId,
+          channelId,
+          updatedAt: '2026-12-01T00:00:00.000Z',
+        },
+      },
+      options: { maxCardBytes: 10 },
+    });
+    recordMessage(s.deps.state, {
+      appId: 'app',
+      conversationId: channelId,
+      activityId: 'act-top',
+      direction: 'outbound',
+    }, 10);
+    const result = await run(sendCardTool(s.deps), s.context, {
+      replyToMessageId: 'act-top',
+      card: { type: 'AdaptiveCard', version: '1.4', body: [] },
+    });
+    expect(result.status).toBe('error');
+    expect(result.error).toContain('max 10');
+    expect(s.sent).toHaveLength(0);
+  });
 });
 
 describe('teams__update_card', () => {

@@ -41,7 +41,7 @@ The connector accepts personal chats, group chats, and standard team channels, a
 
 Use `scripts/provision-teams-bot.mjs` for each participant or `scripts/provision-all.mjs` for a selection. Existing bot registrations are reused; new identities are added through Legion's `pair` API and discovered on the next rescan (60 seconds by default). `--force` registers a replacement and updates the participant file; restart Legion or reconcile its in-memory collective before relying on the replacement, because the old identity remains active until then. See the [README](../README.md#provisioning) for arguments, credentials, and the dry-run warning. Manually install every bot in Teams; registration alone does not install it for users.
 
-The generated Teams app manifest is version `1.2.0` and advertises the `/new`, `/switch`, `/compact`, `/context`, `/whoami`, `/pair`, and `/help` commands. It includes `personal`, `groupChat`, and `team` scopes and no RSC permissions. Updating an existing install requires uploading the new package (or updating the app) in Teams; the command list and `team` scope are not picked up from a bot restart alone.
+The generated Teams app manifest uses manifest schema `1.25` with `supportsChannelFeatures: "tier1"`, app version `1.2.0`, and advertises the `/new`, `/switch`, `/compact`, `/context`, `/whoami`, `/pair`, and `/help` commands. It includes `personal`, `groupChat`, and `team` scopes and no RSC permissions. Updating an existing install requires uploading the new package (or updating the app) in Teams; the command list and `team` scope are not picked up from a bot restart alone.
 
 ## Account requests
 
@@ -93,6 +93,16 @@ node scripts/smoke-account-requests.mjs
 ```
 
 `LEGION_TEAMS_SMOKE_BASE` defaults to `http://127.0.0.1:3978`; `LEGION_TEAMS_SMOKE_PARTICIPANT` defaults to `assistant`. Set `SMOKE_DECISION=decline` to exercise the decline path. If `LEGION_TEAMS_SMOKE_LOG` points at the Legion log and the runtime logs SDK sends as `[teams-send]`, the script also verifies the prompt and review card sends; otherwise it submits without a prompt-card activity ID. The script creates a synthetic requester and a `teams-request-<id>` participant; remove them after the run if the workspace is shared.
+
+### Local card-thread reply smoke test
+
+`scripts/smoke-card-reply.mjs` exercises `teams__send_card` with `replyToMessageId` against the built connector tools, a fake Teams app, and a temporary state directory. It needs no live Teams delivery, channel, or bot credentials. Build first with `npm run build`, then run:
+
+```bash
+node scripts/smoke-card-reply.mjs
+```
+
+It verifies top-level channel cards get a `<channelId>;messageid=<activityId>` reply thread, replies to thread messages stay in the thread, replies can be updated with `teams__update_card`, Legion message-id targeting works, state persists without creating or binding a Legion conversation, mutual-exclusion and card-size limits hold, and unknown, inbound, other-bot, personal, group-chat, non-standard-channel, and channels-disabled targets are rejected without sending.
 
 ## Operations and troubleshooting
 
