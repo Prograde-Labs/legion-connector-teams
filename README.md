@@ -201,6 +201,55 @@ supported yet.
 
 Cold outreach to a channel requires the channel participant to already exist with a `teams-channel` identity. It is created by the first @mention (pairing or auto-provision) or by manual pairing. Proactive messages before the first mention are best-effort and depend on the bot being installed in the team.
 
+## Outbound mentions
+
+In `groupChat` and `channel` conversations, the connector expands `@participantId`
+and unique `@Display Name` tokens in agent-authored text and Adaptive Card
+`TextBlock`/`FactSet` fields into Teams mentions. A participant is eligible when
+it is active (`status` omitted or `"active"`) and has a non-empty `teams` identity
+`externalId` (the Entra object ID). The mention uses the participant's Legion
+`name`, falling back to the participant ID, and resolves locally; the connector
+does not verify group membership or contact visibility.
+
+- Exact participant IDs win over display names.
+- Display names match case-insensitively, with longer multi-word names tried
+  first; duplicate display names stay literal.
+- Unknown, retired, and non-Teams tokens stay literal. Email addresses are not
+  treated as mentions.
+- Escape a literal `@` as `\@`; other backslashes are unchanged.
+- Personal 1:1 chats, system messages, command replies, approval cards,
+  account-review cards, and channel reply hints are never mention-expanded.
+- Streaming replays the final segment with mention entities; proactive messages
+  keep mention tokens atomic when chunking. Adaptive Cards append mention
+  entities to `msteams.entities` and apply `maxCardBytes` after expansion.
+
+Text:
+
+```text
+Hi @bob and @Bob Smith — see the notes from \@oncall.
+```
+
+The connector sends body markup `<at>Bob</at>` / `<at>Bob Smith</at>` with
+matching `mention` entities and leaves the escaped `@oncall` literal.
+
+Adaptive Card body elements:
+
+```json
+{
+  "type": "AdaptiveCard",
+  "version": "1.4",
+  "body": [
+    { "type": "TextBlock", "text": "Hi @bob" },
+    {
+      "type": "FactSet",
+      "facts": [{ "title": "Owner", "value": "@alice" }]
+    }
+  ]
+}
+```
+
+The connector appends mention entities to the card's `msteams.entities`.
+
 ## Tools
 
 The connector contributes four Teams tools (controlled by the `tools` option):
